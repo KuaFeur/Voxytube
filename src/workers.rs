@@ -97,7 +97,7 @@ async fn request_subscription(state: &AppState, channel_id: &str, current_state:
         Ok(None) => return,
         Err(err) => {
             error!(channel_id, error = %err, "failed to load WebSub subscription");
-            release_subscription_lock(state, channel_id, Some(err.to_string())).await;
+            release_subscription_lock(state, channel_id, Some(err.to_string()), current_state, verify.clone()).await;
             return;
         }
     };
@@ -105,7 +105,7 @@ async fn request_subscription(state: &AppState, channel_id: &str, current_state:
     let topic: String = match sqlx::Row::try_get(&row, "topic_url") {
         Ok(value) => value,
         Err(err) => {
-            release_subscription_lock(state, channel_id, Some(err.to_string())).await;
+            release_subscription_lock(state, channel_id, Some(err.to_string()), current_state, verify.clone()).await;
             return;
         }
     };
@@ -138,8 +138,10 @@ async fn request_subscription(state: &AppState, channel_id: &str, current_state:
             let update = sqlx::query(
                 "UPDATE websub_subscriptions
                  SET updated_at = NOW(), last_error = NULL, subscription_locked_until = NULL
-                 WHERE channel_id = $1"
-            ).bind(channel_id).execute(&state.db).await;
+                 WHERE channel_id = $1
+                   AND state = $2
+                   AND verify_token IS NOT DISTINCT FROM $3"
+            ).bind(channel_id).bind(current_state).bind(&verify).execute(&state.db).await;
             if let Err(err) = update {
                 error!(channel_id, error = %err, "failed to record accepted WebSub request");
             }
@@ -148,7 +150,7 @@ async fn request_subscription(state: &AppState, channel_id: &str, current_state:
         Ok(response) => {
             let message = format!("hub returned HTTP {}", response.status());
             warn!(channel_id, mode, error = %message, "WebSub request failed");
-            release_subscription_lock(state, channel_id, Some(message)).await;
+            release_subscription_lock(state, channel_id, Some(message), current_state, verify.clone()).await;
         }
         Err(err) => {
             warn!(channel_id, mode, error = %err, "WebSub request failed");
@@ -157,14 +159,24 @@ async fn request_subscription(state: &AppState, channel_id: &str, current_state:
     }
 }
 
-async fn release_subscription_lock(state: &AppState, channel_id: &str, message: Option<String>) {
+async fn release_subscription_lock(
+    state: &AppState,
+    channel_id: &str,
+    message: Option<String>,
+    current_state: &str,
+    verify_token: Option<String>,
+) {
     if let Err(err) = sqlx::query(
         "UPDATE websub_subscriptions
          SET subscription_locked_until = NULL, updated_at = NOW(), last_error = $2
-         WHERE channel_id = $1"
+         WHERE channel_id = $1
+           AND state = $3
+           AND verify_token IS NOT DISTINCT FROM $4"
     )
     .bind(channel_id)
     .bind(message)
+    .bind(current_state)
+    .bind(verify_token)
     .execute(&state.db)
     .await {
         error!(channel_id, error = %err, "failed to release WebSub subscription lock");
