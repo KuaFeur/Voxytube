@@ -44,7 +44,7 @@ The authenticated `GET /api/v1/metrics` endpoint returns database-backed queue a
 - P50 and P95 delivery latency for events delivered in the last 24 hours.
 - Subscription counts grouped by state.
 
-Send the same `Authorization: Bearer $API_TOKEN` header used by the management API. Latency values measure time from outbox creation to successful delivery; they do not measure YouTube publication-to-webhook latency. Metrics are computed from PostgreSQL when requested, not exported as Prometheus metrics.
+Send the same `Authorization: Bearer $API_TOKEN` header used by the management API. Latency values measure time from outbox creation to successful delivery; they do not measure YouTube publication-to-webhook latency. Metrics are computed from PostgreSQL when requested, not exported as Prometheus metrics. Partial indexes keep state counts and the 24-hour delivery percentile reads focused on the relevant outbox rows as delivery history grows.
 
 ## Worker lease recovery
 
