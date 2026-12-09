@@ -270,10 +270,12 @@ async fn process_rss_feed(state: AppState, job: RssJob, interval_seconds: u64) {
              SET poll_failures = 0, last_error = NULL,
                  next_poll_at = NOW() + ($2 * INTERVAL '1 second'),
                  rss_locked_until = NULL
-             WHERE channel_id = $1"
+             WHERE channel_id = $1 AND verify_token IS NOT DISTINCT FROM $3
+               AND state IN ('active', 'pending')"
         )
         .bind(&job.channel_id)
         .bind(interval_seconds as i64)
+        .bind(&job.verify_token)
         .execute(&state.db)
         .await;
         if let Err(err) = result {
@@ -352,12 +354,14 @@ async fn process_rss_feed(state: AppState, job: RssJob, interval_seconds: u64) {
              poll_failures = 0, last_error = NULL,
              next_poll_at = NOW() + ($4 * INTERVAL '1 second'),
              rss_locked_until = NULL
-         WHERE channel_id = $1"
+         WHERE channel_id = $1 AND verify_token IS NOT DISTINCT FROM $5
+           AND state IN ('active', 'pending')"
     )
     .bind(&job.channel_id)
     .bind(new_etag)
     .bind(new_modified)
     .bind(interval_seconds as i64)
+    .bind(&job.verify_token)
     .execute(&state.db)
     .await;
 
