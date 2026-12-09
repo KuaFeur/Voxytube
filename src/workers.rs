@@ -317,7 +317,7 @@ async fn process_rss_feed(state: AppState, job: RssJob, interval_seconds: u64) {
         }
         // Unknown publication dates must not silently poison deduplication:
         // a later WebSub delivery would otherwise be discarded as a duplicate.
-        let should_enqueue = video.published_at.map(|published| published >= job.created_at).unwrap_or(true);
+        let should_enqueue = should_enqueue_rss_video(video.published_at, video.updated_at, job.created_at);
         if let Err(err) = persist_video(&state, video, "rss", should_enqueue).await {
             error!(channel_id = %job.channel_id, error = %err, "failed to persist RSS video");
             record_rss_failure(&state, &job.channel_id, err.to_string()).await;
@@ -461,10 +461,8 @@ async fn schedule_delivery_retry(
     message: String,
     retry_after: Option<i64>,
 ) {
-    let exponent = job.attempts.clamp(1, 10) as u32;
-    let base_delay = (5_i64 * 2_i64.pow(exponent)).min(3600);
-    let jitter = (rand::random::<u64>() % ((base_delay / 4).max(1) as u64)) as i64;
-    let delay = retry_after.unwrap_or(base_delay + jitter).clamp(1, 3600);
+    let jitter = rand::random::<u64>() % 900;
+    let delay = delivery_retry_delay(job.attempts, retry_after, jitter as i64);
     let status = if job.attempts >= 20 { "dead" } else { "pending" };
 
     if let Err(err) = sqlx::query(
@@ -483,5 +481,57 @@ async fn schedule_delivery_retry(
         error!(worker_id, event_id = job.id, error = %err, "failed to schedule webhook retry");
     } else {
         warn!(worker_id, event_id = job.id, status, delay_seconds = delay, error = %message, "webhook delivery failed");
+    }
+}
+
+
+fn should_enqueue_rss_video(
+    published_at: Option<DateTime<Utc>>,
+    updated_at: Option<DateTime<Utc>>,
+    created_at: DateTime<Utc>,
+) -> bool {
+    published_at.or(updated_at).map(|date| date >= created_at).unwrap_or(true)
+}
+
+fn delivery_retry_delay(attempts: i32, retry_after: Option<i64>, jitter: i64) -> i64 {
+    if let Some(retry_after) = retry_after {
+        return retry_after.clamp(1, 3600);
+    }
+    let exponent = attempts.clamp(1, 10) as u32;
+    let base_delay = (5_i64 * 2_i64.pow(exponent)).min(3600);
+    base_delay.saturating_add(jitter.clamp(0, base_delay / 4)).min(3600)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn unknown_rss_dates_are_not_silently_discarded() {
+        let created = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+        assert!(should_enqueue_rss_video(None, None, created));
+    }
+
+    #[test]
+    fn rss_uses_updated_date_when_published_date_is_missing() {
+        let created = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+        let updated = Utc.with_ymd_and_hms(2026, 12, 2, 0, 0, 0).unwrap();
+        assert!(should_enqueue_rss_video(None, Some(updated), created));
+    }
+
+    #[test]
+    fn old_rss_entries_are_not_enqueued() {
+        let created = Utc.with_ymd_and_hms(2026, 12, 2, 0, 0, 0).unwrap();
+        let published = Utc.with_ymd_and_hms(2026, 11, 30, 0, 0, 0).unwrap();
+        assert!(!should_enqueue_rss_video(Some(published), None, created));
+    }
+
+    #[test]
+    fn retry_backoff_is_bounded_and_honors_retry_after() {
+        assert_eq!(delivery_retry_delay(1, None, 100), 110);
+        assert_eq!(delivery_retry_delay(20, None, 10_000), 3600);
+        assert_eq!(delivery_retry_delay(1, Some(7200), 0), 3600);
+        assert_eq!(delivery_retry_delay(1, Some(0), 0), 1);
     }
 }
