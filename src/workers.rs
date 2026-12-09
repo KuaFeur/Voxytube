@@ -60,7 +60,14 @@ pub async fn subscription_worker(state: AppState) {
             )
             UPDATE websub_subscriptions AS subscriptions
             SET subscription_locked_until = NOW() + INTERVAL '1 minute',
-                subscription_lease_generation = subscriptions.subscription_lease_generation + 1
+                subscription_lease_generation = subscriptions.subscription_lease_generation + 1,
+                -- Rotate the Hub challenge token on every attempt so a delayed
+                -- challenge from an older request cannot activate this lease.
+                verify_token = gen_random_uuid()::text,
+                -- A token rotation also invalidates any RSS task holding the
+                -- previous subscription snapshot.
+                rss_locked_until = NULL,
+                rss_lease_generation = subscriptions.rss_lease_generation + 1
             FROM due
             WHERE subscriptions.channel_id = due.channel_id
             RETURNING subscriptions.channel_id, subscriptions.state, subscriptions.verify_token,
