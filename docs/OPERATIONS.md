@@ -46,6 +46,12 @@ The authenticated `GET /api/v1/metrics` endpoint returns database-backed queue a
 
 Send the same `Authorization: Bearer $API_TOKEN` header used by the management API. Latency values measure time from outbox creation to successful delivery; they do not measure YouTube publication-to-webhook latency. Metrics are computed from PostgreSQL when requested, not exported as Prometheus metrics.
 
+## Worker lease recovery
+
+RSS polling and WebSub subscription jobs use PostgreSQL lease deadlines plus monotonic fencing generations. Every successful claim increments its generation. A worker must present the generation it received when persisting RSS entries, updating feed cursors, recording poll failures, or releasing a subscription lock. If its lease expires and another worker claims the job, writes from the older worker affect zero rows and cannot overwrite the newer worker's state.
+
+A process crash leaves the lease to expire; the next scheduler pass can reclaim it. This fencing protects database state, but it cannot cancel an HTTP request already accepted by an external WebSub Hub. A late Hub challenge is separately checked against the current verification token and subscription state.
+
 ## Delivery semantics
 
 VoxyTube persists a video and its outbox event in one PostgreSQL transaction. Delivery is at-least-once: a network timeout can occur after the receiver has accepted the request. The receiver should deduplicate using the `Idempotency-Key` header. Events that reach 20 failed attempts move to the `dead` state and require operator inspection.
