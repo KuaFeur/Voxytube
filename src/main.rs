@@ -244,7 +244,7 @@ async fn metrics(
                 ORDER BY EXTRACT(EPOCH FROM (delivered_at - created_at))::DOUBLE PRECISION
             ) FILTER (WHERE status = 'delivered' AND delivered_at >= NOW() - INTERVAL '24 hours') AS delivery_p50_seconds,
             percentile_cont(0.95) WITHIN GROUP (
-                ORDER BY EXTRACT(EPOCH FROM (delivered_at - created_at))
+                ORDER BY EXTRACT(EPOCH FROM (delivered_at - created_at))::DOUBLE PRECISION
             ) FILTER (WHERE status = 'delivered' AND delivered_at >= NOW() - INTERVAL '24 hours') AS delivery_p95_seconds
          FROM event_outbox"
     )
