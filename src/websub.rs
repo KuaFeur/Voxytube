@@ -114,7 +114,7 @@ pub async fn notification(State(state): State<AppState>, headers: HeaderMap, bod
     }
     for video in videos {
         info!(channel_id = %video.channel_id, video_id = %video.video_id, title = %video.title, "WebSub video notification accepted");
-        if let Err(e) = persist_video(&state, video, "websub", true, verify_token.clone(), None).await {
+        if let Err(e) = persist_video(&state, video, "websub", true, None, Some(secret.clone()), None).await {
             error!(error=%e, "failed to persist WebSub event");
             return StatusCode::SERVICE_UNAVAILABLE;
         }
