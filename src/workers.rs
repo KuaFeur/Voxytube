@@ -474,7 +474,7 @@ async fn deliver_event(state: &AppState, worker_id: usize, job: DeliveryJob) {
 
     match request.send().await {
         Ok(response) if response.status().is_success() => {
-            if let Err(err) = sqlx::query(
+            match sqlx::query(
                 "UPDATE event_outbox
                  SET status = 'delivered', delivered_at = NOW(), last_error = NULL, locked_at = NULL
                  WHERE id = $1 AND status = 'processing' AND attempts = $2"
@@ -483,9 +483,15 @@ async fn deliver_event(state: &AppState, worker_id: usize, job: DeliveryJob) {
             .bind(job.attempts)
             .execute(&state.db)
             .await {
-                error!(worker_id, event_id = job.id, error = %err, "failed to mark webhook event delivered");
-            } else {
-                info!(worker_id, event_id = job.id, "webhook delivery result recorded if lease is current");
+                Ok(result) if result.rows_affected() == 1 => {
+                    info!(worker_id, event_id = job.id, "event delivered to destination");
+                }
+                Ok(_) => {
+                    warn!(worker_id, event_id = job.id, attempt = job.attempts, "ignored stale webhook delivery result");
+                }
+                Err(err) => {
+                    error!(worker_id, event_id = job.id, error = %err, "failed to mark webhook event delivered");
+                }
             }
         }
         Ok(response) => {
@@ -512,7 +518,7 @@ async fn schedule_delivery_retry(
     let delay = delivery_retry_delay(job.attempts, retry_after, jitter as i64);
     let status = if job.attempts >= 20 { "dead" } else { "pending" };
 
-    if let Err(err) = sqlx::query(
+    match sqlx::query(
         "UPDATE event_outbox
          SET status = $2, last_error = $3,
              next_attempt_at = NOW() + ($4 * INTERVAL '1 second'),
@@ -526,9 +532,15 @@ async fn schedule_delivery_retry(
     .bind(job.attempts)
     .execute(&state.db)
     .await {
-        error!(worker_id, event_id = job.id, error = %err, "failed to schedule webhook retry");
-    } else {
-        warn!(worker_id, event_id = job.id, status, delay_seconds = delay, error = %message, "webhook delivery failed");
+        Ok(result) if result.rows_affected() == 1 => {
+            warn!(worker_id, event_id = job.id, status, delay_seconds = delay, error = %message, "webhook delivery failed");
+        }
+        Ok(_) => {
+            warn!(worker_id, event_id = job.id, attempt = job.attempts, "ignored stale webhook retry result");
+        }
+        Err(err) => {
+            error!(worker_id, event_id = job.id, error = %err, "failed to schedule webhook retry");
+        }
     }
 }
 
