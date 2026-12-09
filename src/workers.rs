@@ -39,7 +39,7 @@ pub async fn subscription_worker(state: AppState) {
                 SELECT channel_id
                 FROM websub_subscriptions
                 WHERE (
-                    (state = 'pending' AND updated_at < NOW() - INTERVAL '30 seconds')
+                    (state = 'pending' AND updated_at < NOW() - INTERVAL '4 minutes')
                     OR (state = 'active' AND (lease_expires_at IS NULL OR lease_expires_at < NOW() + INTERVAL '12 hours')
                         AND updated_at < NOW() - INTERVAL '4 minutes')
                     OR (state = 'unsubscribing' AND updated_at < NOW() - INTERVAL '4 minutes')
