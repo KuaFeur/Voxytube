@@ -420,15 +420,17 @@ async fn stale_subscription_and_rss_workers_cannot_overwrite_reclaimed_leases() 
     let channel_id = format!("UC{}", Uuid::new_v4().simple());
     let topic = format!("https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}");
     let initial_verify_token = Uuid::new_v4().to_string();
+    let initial_secret = Uuid::new_v4().to_string();
     sqlx::query(
         "INSERT INTO websub_subscriptions
-         (channel_id, topic_url, callback_url, verify_token, state, next_poll_at)
-         VALUES ($1,$2,$3,$4,'active',NOW())"
+         (channel_id, topic_url, callback_url, verify_token, secret, state, next_poll_at)
+         VALUES ($1,$2,$3,$4,$5,'active',NOW())"
     )
     .bind(&channel_id)
     .bind(&topic)
     .bind("https://example.test/websub")
     .bind(&initial_verify_token)
+    .bind(&initial_secret)
     .execute(&pool)
     .await
     .expect("insert lease fencing subscription");
@@ -517,6 +519,50 @@ async fn stale_subscription_and_rss_workers_cannot_overwrite_reclaimed_leases() 
     .await
     .expect("attempt delayed old WebSub challenge");
     assert_eq!(delayed_old_challenge.rows_affected(), 0);
+
+    // WebSub notifications are authenticated by the stable HMAC secret, not
+    // the rotating Hub challenge token. A legitimate in-flight notification
+    // must remain acceptable during subscription renewal.
+    let signed_notification_subscription = sqlx::query_scalar::<_, String>(
+        "SELECT state FROM websub_subscriptions
+         WHERE channel_id=$1 AND state='active'
+           AND ($2::TEXT IS NULL OR verify_token IS NOT DISTINCT FROM $2)
+           AND ($3::TEXT IS NULL OR secret IS NOT DISTINCT FROM $3)
+           AND ($4::BIGINT IS NULL OR rss_lease_generation=$4)"
+    )
+    .bind(&channel_id)
+    .bind(None::<String>)
+    .bind(Some(initial_secret.clone()))
+    .bind(None::<i64>)
+    .fetch_optional(&pool)
+    .await
+    .expect("check signed WebSub notification after challenge-token rotation");
+    assert_eq!(signed_notification_subscription.as_deref(), Some("active"));
+
+    // Re-registering a channel rotates its HMAC secret, so an old in-flight
+    // notification from the previous subscription incarnation is rejected.
+    let replacement_secret = Uuid::new_v4().to_string();
+    sqlx::query("UPDATE websub_subscriptions SET secret=$2 WHERE channel_id=$1")
+        .bind(&channel_id)
+        .bind(&replacement_secret)
+        .execute(&pool)
+        .await
+        .expect("rotate WebSub secret for new subscription incarnation");
+    let stale_signed_notification = sqlx::query_scalar::<_, String>(
+        "SELECT state FROM websub_subscriptions
+         WHERE channel_id=$1 AND state='active'
+           AND ($2::TEXT IS NULL OR verify_token IS NOT DISTINCT FROM $2)
+           AND ($3::TEXT IS NULL OR secret IS NOT DISTINCT FROM $3)
+           AND ($4::BIGINT IS NULL OR rss_lease_generation=$4)"
+    )
+    .bind(&channel_id)
+    .bind(None::<String>)
+    .bind(Some(initial_secret))
+    .bind(None::<i64>)
+    .fetch_optional(&pool)
+    .await
+    .expect("check stale signed WebSub notification after secret rotation");
+    assert!(stale_signed_notification.is_none());
 
     let second_subscription_generation: i64 = sqlx::query_scalar(
         "UPDATE websub_subscriptions
