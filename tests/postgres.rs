@@ -376,3 +376,136 @@ async fn stale_delivery_attempt_cannot_overwrite_a_reclaimed_event() {
         .await
         .expect("cleanup null lease fixture");
 }
+
+
+#[tokio::test]
+async fn stale_subscription_and_rss_workers_cannot_overwrite_reclaimed_leases() {
+    let database_url = std::env::var("DATABASE_URL")
+        .expect("DATABASE_URL must point to the CI PostgreSQL service");
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await
+        .expect("connect to PostgreSQL");
+
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("apply VoxyTube migrations");
+
+    let channel_id = format!("UC{}", Uuid::new_v4().simple());
+    let topic = format!("https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}");
+    sqlx::query(
+        "INSERT INTO websub_subscriptions
+         (channel_id, topic_url, callback_url, verify_token, state, next_poll_at)
+         VALUES ($1,$2,$3,$4,'active',NOW())"
+    )
+    .bind(&channel_id)
+    .bind(&topic)
+    .bind("https://example.test/websub")
+    .bind(Uuid::new_v4().to_string())
+    .execute(&pool)
+    .await
+    .expect("insert lease fencing subscription");
+
+    let first_rss_generation: i64 = sqlx::query_scalar(
+        "UPDATE websub_subscriptions
+         SET rss_lease_generation = rss_lease_generation + 1,
+             rss_locked_until = NOW() + INTERVAL '90 seconds'
+         WHERE channel_id=$1
+         RETURNING rss_lease_generation"
+    )
+    .bind(&channel_id)
+    .fetch_one(&pool)
+    .await
+    .expect("claim first RSS lease");
+
+    let second_rss_generation: i64 = sqlx::query_scalar(
+        "UPDATE websub_subscriptions
+         SET rss_lease_generation = rss_lease_generation + 1,
+             rss_locked_until = NOW() + INTERVAL '90 seconds'
+         WHERE channel_id=$1
+         RETURNING rss_lease_generation"
+    )
+    .bind(&channel_id)
+    .fetch_one(&pool)
+    .await
+    .expect("simulate reclaiming RSS lease");
+    assert_eq!(second_rss_generation, first_rss_generation + 1);
+
+    let stale_rss_cursor = sqlx::query(
+        "UPDATE websub_subscriptions
+         SET etag='stale-etag', rss_locked_until=NULL
+         WHERE channel_id=$1 AND rss_lease_generation=$2"
+    )
+    .bind(&channel_id)
+    .bind(first_rss_generation)
+    .execute(&pool)
+    .await
+    .expect("attempt stale RSS cursor update");
+    assert_eq!(stale_rss_cursor.rows_affected(), 0);
+
+    let current_rss_cursor = sqlx::query(
+        "UPDATE websub_subscriptions
+         SET etag='current-etag', rss_locked_until=NULL
+         WHERE channel_id=$1 AND rss_lease_generation=$2"
+    )
+    .bind(&channel_id)
+    .bind(second_rss_generation)
+    .execute(&pool)
+    .await
+    .expect("update cursor from current RSS lease");
+    assert_eq!(current_rss_cursor.rows_affected(), 1);
+
+    let first_subscription_generation: i64 = sqlx::query_scalar(
+        "UPDATE websub_subscriptions
+         SET subscription_lease_generation = subscription_lease_generation + 1,
+             subscription_locked_until = NOW() + INTERVAL '1 minute'
+         WHERE channel_id=$1
+         RETURNING subscription_lease_generation"
+    )
+    .bind(&channel_id)
+    .fetch_one(&pool)
+    .await
+    .expect("claim first subscription lease");
+
+    let second_subscription_generation: i64 = sqlx::query_scalar(
+        "UPDATE websub_subscriptions
+         SET subscription_lease_generation = subscription_lease_generation + 1,
+             subscription_locked_until = NOW() + INTERVAL '1 minute'
+         WHERE channel_id=$1
+         RETURNING subscription_lease_generation"
+    )
+    .bind(&channel_id)
+    .fetch_one(&pool)
+    .await
+    .expect("simulate reclaiming subscription lease");
+    assert_eq!(second_subscription_generation, first_subscription_generation + 1);
+
+    let stale_subscription_release = sqlx::query(
+        "UPDATE websub_subscriptions
+         SET subscription_locked_until=NULL, last_error='stale worker'
+         WHERE channel_id=$1 AND subscription_lease_generation=$2"
+    )
+    .bind(&channel_id)
+    .bind(first_subscription_generation)
+    .execute(&pool)
+    .await
+    .expect("attempt stale subscription release");
+    assert_eq!(stale_subscription_release.rows_affected(), 0);
+
+    let current_error: Option<String> = sqlx::query_scalar(
+        "SELECT last_error FROM websub_subscriptions WHERE channel_id=$1"
+    )
+    .bind(&channel_id)
+    .fetch_one(&pool)
+    .await
+    .expect("read subscription error after stale release");
+    assert_ne!(current_error.as_deref(), Some("stale worker"));
+
+    sqlx::query("DELETE FROM websub_subscriptions WHERE channel_id=$1")
+        .bind(&channel_id)
+        .execute(&pool)
+        .await
+        .expect("cleanup lease fencing subscription");
+}
