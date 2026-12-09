@@ -20,7 +20,7 @@ curl -X POST "https://your-host.example/api/v1/channels" \
   -d '{"channel_id":"UCxxxxxxxxxxxxxxxxxxxxxx"}'
 ```
 
-A `202 Accepted` means the subscription request was sent. It is not proof that YouTube has verified it. Poll `GET /api/v1/channels` until the channel state is `active`.
+A `202 Accepted` means the subscription request is queued or already exists. The background worker contacts the WebSub Hub; it is not proof that YouTube has verified the subscription. Poll `GET /api/v1/channels` until the channel state is `active`.
 
 ## Backup and restore
 
