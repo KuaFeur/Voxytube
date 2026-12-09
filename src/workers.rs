@@ -1,0 +1,487 @@
+use crate::{persist_video, websub, AppState};
+use chrono::{DateTime, Utc};
+use sqlx::FromRow;
+use std::time::Duration;
+use tracing::{error, info, warn};
+
+const RSS_BATCH_SIZE: i64 = 12;
+const RSS_BODY_LIMIT: usize = 1024 * 1024;
+const DELIVERY_IDLE_POLL: Duration = Duration::from_millis(500);
+
+#[derive(FromRow)]
+struct SubscriptionJob {
+    channel_id: String,
+    state: String,
+}
+
+#[derive(FromRow)]
+struct RssJob {
+    channel_id: String,
+    topic_url: String,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(FromRow)]
+struct DeliveryJob {
+    id: i64,
+    payload: serde_json::Value,
+    attempts: i32,
+}
+
+pub async fn subscription_worker(state: AppState) {
+    let mut interval = tokio::time::interval(Duration::from_secs(2));
+    loop {
+        interval.tick().await;
+        let jobs = sqlx::query_as::<_, SubscriptionJob>(
+            "WITH due AS (
+                SELECT channel_id
+                FROM websub_subscriptions
+                WHERE (
+                    (state = 'pending' AND updated_at < NOW() - INTERVAL '30 seconds')
+                    OR (state = 'active' AND (lease_expires_at IS NULL OR lease_expires_at < NOW() + INTERVAL '12 hours')
+                        AND updated_at < NOW() - INTERVAL '4 minutes')
+                    OR (state = 'unsubscribing' AND updated_at < NOW() - INTERVAL '4 minutes')
+                )
+                AND (subscription_locked_until IS NULL OR subscription_locked_until < NOW())
+                ORDER BY updated_at, channel_id
+                FOR UPDATE SKIP LOCKED
+                LIMIT 10
+            )
+            UPDATE websub_subscriptions AS subscriptions
+            SET subscription_locked_until = NOW() + INTERVAL '1 minute'
+            FROM due
+            WHERE subscriptions.channel_id = due.channel_id
+            RETURNING subscriptions.channel_id, subscriptions.state"
+        )
+        .fetch_all(&state.db)
+        .await;
+
+        let jobs = match jobs {
+            Ok(jobs) => jobs,
+            Err(err) => {
+                error!(error = %err, "failed to claim WebSub subscription jobs");
+                continue;
+            }
+        };
+        if jobs.is_empty() {
+            continue;
+        }
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for job in jobs {
+            let worker_state = state.clone();
+            tasks.spawn(async move {
+                request_subscription(&worker_state, &job.channel_id, &job.state).await;
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            if let Err(err) = result {
+                error!(error = %err, "WebSub subscription task panicked");
+            }
+        }
+    }
+}
+
+async fn request_subscription(state: &AppState, channel_id: &str, current_state: &str) {
+    let row = sqlx::query(
+        "SELECT topic_url, secret, verify_token FROM websub_subscriptions WHERE channel_id = $1"
+    )
+    .bind(channel_id)
+    .fetch_optional(&state.db)
+    .await;
+
+    let row = match row {
+        Ok(Some(row)) => row,
+        Ok(None) => return,
+        Err(err) => {
+            error!(channel_id, error = %err, "failed to load WebSub subscription");
+            release_subscription_lock(state, channel_id, Some(err.to_string())).await;
+            return;
+        }
+    };
+
+    let topic: String = match sqlx::Row::try_get(&row, "topic_url") {
+        Ok(value) => value,
+        Err(err) => {
+            release_subscription_lock(state, channel_id, Some(err.to_string())).await;
+            return;
+        }
+    };
+    let secret: Option<String> = sqlx::Row::try_get(&row, "secret").ok().flatten();
+    let verify: Option<String> = sqlx::Row::try_get(&row, "verify_token").ok().flatten();
+    let mode = if current_state == "unsubscribing" { "unsubscribe" } else { "subscribe" };
+
+    let mut form = vec![
+        ("hub.callback", state.config.callback_url.as_str()),
+        ("hub.mode", mode),
+        ("hub.topic", topic.as_str()),
+        ("hub.verify", "async"),
+        ("hub.lease_seconds", "864000"),
+    ];
+    if let Some(value) = verify.as_deref() {
+        form.push(("hub.verify_token", value));
+    }
+    if let Some(value) = secret.as_deref() {
+        form.push(("hub.secret", value));
+    }
+
+    let result = state.http.post(&state.config.hub_url)
+        .timeout(Duration::from_secs(12))
+        .form(&form)
+        .send()
+        .await;
+
+    match result {
+        Ok(response) if response.status().is_success() => {
+            let update = sqlx::query(
+                "UPDATE websub_subscriptions
+                 SET updated_at = NOW(), last_error = NULL, subscription_locked_until = NULL
+                 WHERE channel_id = $1"
+            ).bind(channel_id).execute(&state.db).await;
+            if let Err(err) = update {
+                error!(channel_id, error = %err, "failed to record accepted WebSub request");
+            }
+            info!(channel_id, mode, "WebSub request accepted by hub");
+        }
+        Ok(response) => {
+            let message = format!("hub returned HTTP {}", response.status());
+            warn!(channel_id, mode, error = %message, "WebSub request failed");
+            release_subscription_lock(state, channel_id, Some(message)).await;
+        }
+        Err(err) => {
+            warn!(channel_id, mode, error = %err, "WebSub request failed");
+            release_subscription_lock(state, channel_id, Some(err.to_string())).await;
+        }
+    }
+}
+
+async fn release_subscription_lock(state: &AppState, channel_id: &str, message: Option<String>) {
+    if let Err(err) = sqlx::query(
+        "UPDATE websub_subscriptions
+         SET subscription_locked_until = NULL, updated_at = NOW(), last_error = $2
+         WHERE channel_id = $1"
+    )
+    .bind(channel_id)
+    .bind(message)
+    .execute(&state.db)
+    .await {
+        error!(channel_id, error = %err, "failed to release WebSub subscription lock");
+    }
+}
+
+pub async fn rss_worker(state: AppState) {
+    let interval_seconds = state.config.rss_interval_seconds.max(60);
+    let mut interval = tokio::time::interval(Duration::from_secs(2));
+
+    loop {
+        interval.tick().await;
+        let jobs = sqlx::query_as::<_, RssJob>(
+            "WITH due AS (
+                SELECT channel_id
+                FROM websub_subscriptions
+                WHERE state IN ('active', 'pending')
+                  AND (next_poll_at IS NULL OR next_poll_at <= NOW())
+                  AND (rss_locked_until IS NULL OR rss_locked_until < NOW())
+                ORDER BY next_poll_at NULLS FIRST, channel_id
+                FOR UPDATE SKIP LOCKED
+                LIMIT $1
+            )
+            UPDATE websub_subscriptions AS subscriptions
+            SET rss_locked_until = NOW() + INTERVAL '90 seconds'
+            FROM due
+            WHERE subscriptions.channel_id = due.channel_id
+            RETURNING subscriptions.channel_id, subscriptions.topic_url,
+                      subscriptions.etag, subscriptions.last_modified, subscriptions.created_at"
+        )
+        .bind(RSS_BATCH_SIZE)
+        .fetch_all(&state.db)
+        .await;
+
+        let jobs = match jobs {
+            Ok(jobs) => jobs,
+            Err(err) => {
+                error!(error = %err, "RSS scheduler failed to claim due feeds");
+                continue;
+            }
+        };
+        if jobs.is_empty() {
+            continue;
+        }
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for job in jobs {
+            let worker_state = state.clone();
+            tasks.spawn(async move {
+                process_rss_feed(worker_state, job, interval_seconds).await;
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            if let Err(err) = result {
+                error!(error = %err, "RSS feed task panicked");
+            }
+        }
+    }
+}
+
+async fn process_rss_feed(state: AppState, job: RssJob, interval_seconds: u64) {
+    let mut request = state.http.get(&job.topic_url)
+        .timeout(Duration::from_secs(12));
+    if let Some(etag) = job.etag.as_deref() {
+        request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+    if let Some(modified) = job.last_modified.as_deref() {
+        request = request.header(reqwest::header::IF_MODIFIED_SINCE, modified);
+    }
+
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(err) => {
+            record_rss_failure(&state, &job.channel_id, err.to_string()).await;
+            return;
+        }
+    };
+
+    if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+        let result = sqlx::query(
+            "UPDATE websub_subscriptions
+             SET poll_failures = 0, last_error = NULL,
+                 next_poll_at = NOW() + ($2 * INTERVAL '1 second'),
+                 rss_locked_until = NULL
+             WHERE channel_id = $1"
+        )
+        .bind(&job.channel_id)
+        .bind(interval_seconds as i64)
+        .execute(&state.db)
+        .await;
+        if let Err(err) = result {
+            error!(channel_id = %job.channel_id, error = %err, "failed to schedule next RSS poll");
+        }
+        return;
+    }
+
+    if !response.status().is_success() {
+        record_rss_failure(&state, &job.channel_id, format!("RSS HTTP {}", response.status())).await;
+        return;
+    }
+
+    if response.content_length().is_some_and(|length| length > RSS_BODY_LIMIT as u64) {
+        record_rss_failure(&state, &job.channel_id, "RSS response exceeded 1 MiB".into()).await;
+        return;
+    }
+
+    let new_etag = response.headers().get(reqwest::header::ETAG)
+        .and_then(|value| value.to_str().ok()).map(str::to_owned);
+    let new_modified = response.headers().get(reqwest::header::LAST_MODIFIED)
+        .and_then(|value| value.to_str().ok()).map(str::to_owned);
+
+    let mut response = response;
+    let mut body = Vec::with_capacity(response.content_length().unwrap_or(0).min(RSS_BODY_LIMIT as u64) as usize);
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len().saturating_add(chunk.len()) > RSS_BODY_LIMIT {
+                    record_rss_failure(&state, &job.channel_id, "RSS response exceeded 1 MiB".into()).await;
+                    return;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(err) => {
+                record_rss_failure(&state, &job.channel_id, err.to_string()).await;
+                return;
+            }
+        }
+    }
+
+    let xml = match std::str::from_utf8(&body) {
+        Ok(xml) => xml,
+        Err(err) => {
+            record_rss_failure(&state, &job.channel_id, err.to_string()).await;
+            return;
+        }
+    };
+
+    let videos = match websub::parse_atom_entries(xml) {
+        Ok(videos) => videos,
+        Err(err) => {
+            record_rss_failure(&state, &job.channel_id, err.to_string()).await;
+            return;
+        }
+    };
+
+    for video in videos {
+        if video.channel_id != job.channel_id {
+            continue;
+        }
+        // Unknown publication dates must not silently poison deduplication:
+        // a later WebSub delivery would otherwise be discarded as a duplicate.
+        let should_enqueue = video.published_at.map(|published| published >= job.created_at).unwrap_or(true);
+        if let Err(err) = persist_video(&state, video, "rss", should_enqueue).await {
+            error!(channel_id = %job.channel_id, error = %err, "failed to persist RSS video");
+            record_rss_failure(&state, &job.channel_id, err.to_string()).await;
+            return;
+        }
+    }
+
+    let result = sqlx::query(
+        "UPDATE websub_subscriptions
+         SET etag = COALESCE($2, etag), last_modified = COALESCE($3, last_modified),
+             poll_failures = 0, last_error = NULL,
+             next_poll_at = NOW() + ($4 * INTERVAL '1 second'),
+             rss_locked_until = NULL
+         WHERE channel_id = $1"
+    )
+    .bind(&job.channel_id)
+    .bind(new_etag)
+    .bind(new_modified)
+    .bind(interval_seconds as i64)
+    .execute(&state.db)
+    .await;
+
+    if let Err(err) = result {
+        error!(channel_id = %job.channel_id, error = %err, "failed to update RSS feed cursor");
+    }
+}
+
+async fn record_rss_failure(state: &AppState, channel_id: &str, message: String) {
+    let result = sqlx::query(
+        "UPDATE websub_subscriptions
+         SET poll_failures = LEAST(poll_failures + 1, 10),
+             last_error = $2,
+             next_poll_at = NOW() + LEAST(3600, (30 * power(2, LEAST(poll_failures, 7)))::int) * INTERVAL '1 second',
+             rss_locked_until = NULL
+         WHERE channel_id = $1"
+    )
+    .bind(channel_id)
+    .bind(&message)
+    .execute(&state.db)
+    .await;
+
+    if let Err(err) = result {
+        error!(channel_id, error = %err, "failed to record RSS failure");
+    } else {
+        warn!(channel_id, error = %message, "RSS feed will be retried with backoff");
+    }
+}
+
+pub async fn delivery_worker(state: AppState, worker_id: usize) {
+    loop {
+        if state.config.webhook_url.is_empty() {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+
+        let job = sqlx::query_as::<_, DeliveryJob>(
+            "WITH candidate AS (
+                SELECT id
+                FROM event_outbox
+                WHERE (
+                    status = 'pending'
+                    OR (status = 'processing' AND locked_at < NOW() - INTERVAL '2 minutes')
+                )
+                  AND next_attempt_at <= NOW()
+                ORDER BY id
+                FOR UPDATE SKIP LOCKED
+                LIMIT 1
+            )
+            UPDATE event_outbox AS events
+            SET status = 'processing', locked_at = NOW(), attempts = attempts + 1
+            FROM candidate
+            WHERE events.id = candidate.id
+            RETURNING events.id, events.payload, events.attempts"
+        )
+        .fetch_optional(&state.db)
+        .await;
+
+        let job = match job {
+            Ok(job) => job,
+            Err(err) => {
+                error!(worker_id, error = %err, "delivery worker failed to claim event");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+
+        let Some(job) = job else {
+            tokio::select! {
+                _ = state.delivery_notify.notified() => {},
+                _ = tokio::time::sleep(DELIVERY_IDLE_POLL) => {},
+            }
+            continue;
+        };
+
+        deliver_event(&state, worker_id, job).await;
+    }
+}
+
+async fn deliver_event(state: &AppState, worker_id: usize, job: DeliveryJob) {
+    let mut request = state.http.post(&state.config.webhook_url)
+        .timeout(Duration::from_secs(8))
+        .header("Idempotency-Key", format!("voxytube-{}", job.id))
+        .json(&job.payload);
+
+    if let Some(token) = &state.config.webhook_token {
+        request = request.bearer_auth(token);
+    }
+
+    match request.send().await {
+        Ok(response) if response.status().is_success() => {
+            if let Err(err) = sqlx::query(
+                "UPDATE event_outbox
+                 SET status = 'delivered', delivered_at = NOW(), last_error = NULL, locked_at = NULL
+                 WHERE id = $1 AND status = 'processing'"
+            )
+            .bind(job.id)
+            .execute(&state.db)
+            .await {
+                error!(worker_id, event_id = job.id, error = %err, "failed to mark webhook event delivered");
+            } else {
+                info!(worker_id, event_id = job.id, "event delivered to destination");
+            }
+        }
+        Ok(response) => {
+            let retry_after = response.headers().get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<i64>().ok());
+            let message = format!("destination endpoint returned HTTP {}", response.status());
+            schedule_delivery_retry(state, worker_id, job, message, retry_after).await;
+        }
+        Err(err) => {
+            schedule_delivery_retry(state, worker_id, job, err.to_string(), None).await;
+        }
+    }
+}
+
+async fn schedule_delivery_retry(
+    state: &AppState,
+    worker_id: usize,
+    job: DeliveryJob,
+    message: String,
+    retry_after: Option<i64>,
+) {
+    let exponent = job.attempts.clamp(1, 10) as u32;
+    let base_delay = (5_i64 * 2_i64.pow(exponent)).min(3600);
+    let jitter = (rand::random::<u64>() % ((base_delay / 4).max(1) as u64)) as i64;
+    let delay = retry_after.unwrap_or(base_delay + jitter).clamp(1, 3600);
+    let status = if job.attempts >= 20 { "dead" } else { "pending" };
+
+    if let Err(err) = sqlx::query(
+        "UPDATE event_outbox
+         SET status = $2, last_error = $3,
+             next_attempt_at = NOW() + ($4 * INTERVAL '1 second'),
+             locked_at = NULL
+         WHERE id = $1 AND status = 'processing'"
+    )
+    .bind(job.id)
+    .bind(status)
+    .bind(&message)
+    .bind(delay)
+    .execute(&state.db)
+    .await {
+        error!(worker_id, event_id = job.id, error = %err, "failed to schedule webhook retry");
+    } else {
+        warn!(worker_id, event_id = job.id, status, delay_seconds = delay, error = %message, "webhook delivery failed");
+    }
+}
