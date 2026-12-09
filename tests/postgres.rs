@@ -218,20 +218,24 @@ async fn operational_metrics_query_handles_delivery_percentiles() {
 
     let metrics = sqlx::query(
         "SELECT
-            COUNT(*) FILTER (WHERE status = 'pending')::BIGINT AS pending,
-            COUNT(*) FILTER (WHERE status = 'processing')::BIGINT AS processing,
-            COUNT(*) FILTER (WHERE status = 'delivered')::BIGINT AS delivered,
-            COUNT(*) FILTER (WHERE status = 'dead')::BIGINT AS dead,
-            COUNT(*) FILTER (WHERE status = 'processing'
-                AND (locked_at IS NULL OR locked_at < NOW() - INTERVAL '2 minutes'))::BIGINT AS stale_processing,
-            EXTRACT(EPOCH FROM (NOW() - MIN(created_at) FILTER (WHERE status = 'pending')))::DOUBLE PRECISION AS oldest_pending_seconds,
-            percentile_cont(0.50) WITHIN GROUP (
+            (SELECT COUNT(*) FROM event_outbox WHERE status = 'pending')::BIGINT AS pending,
+            (SELECT COUNT(*) FROM event_outbox WHERE status = 'processing')::BIGINT AS processing,
+            (SELECT COUNT(*) FROM event_outbox WHERE status = 'delivered')::BIGINT AS delivered,
+            (SELECT COUNT(*) FROM event_outbox WHERE status = 'dead')::BIGINT AS dead,
+            (SELECT COUNT(*) FROM event_outbox
+             WHERE status = 'processing'
+               AND (locked_at IS NULL OR locked_at < NOW() - INTERVAL '2 minutes'))::BIGINT AS stale_processing,
+            EXTRACT(EPOCH FROM (
+                NOW() - (SELECT MIN(created_at) FROM event_outbox WHERE status = 'pending')
+            ))::DOUBLE PRECISION AS oldest_pending_seconds,
+            (SELECT percentile_cont(0.50) WITHIN GROUP (
                 ORDER BY EXTRACT(EPOCH FROM (delivered_at - created_at))::DOUBLE PRECISION
-            ) FILTER (WHERE status = 'delivered' AND delivered_at >= NOW() - INTERVAL '24 hours') AS delivery_p50_seconds,
-            percentile_cont(0.95) WITHIN GROUP (
+             ) FROM event_outbox
+             WHERE status = 'delivered' AND delivered_at >= NOW() - INTERVAL '24 hours') AS delivery_p50_seconds,
+            (SELECT percentile_cont(0.95) WITHIN GROUP (
                 ORDER BY EXTRACT(EPOCH FROM (delivered_at - created_at))::DOUBLE PRECISION
-            ) FILTER (WHERE status = 'delivered' AND delivered_at >= NOW() - INTERVAL '24 hours') AS delivery_p95_seconds
-         FROM event_outbox"
+             ) FROM event_outbox
+             WHERE status = 'delivered' AND delivered_at >= NOW() - INTERVAL '24 hours') AS delivery_p95_seconds"
     )
     .fetch_one(&pool)
     .await
