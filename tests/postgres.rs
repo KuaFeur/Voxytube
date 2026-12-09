@@ -184,3 +184,69 @@ async fn concurrent_outbox_claims_skip_locked_rows() {
         .await
         .expect("cleanup concurrent claim test data");
 }
+
+
+#[tokio::test]
+async fn operational_metrics_query_handles_delivery_percentiles() {
+    let database_url = std::env::var("DATABASE_URL")
+        .expect("DATABASE_URL must point to the CI PostgreSQL service");
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await
+        .expect("connect to PostgreSQL");
+
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("apply VoxyTube migrations");
+
+    let video_id = format!("metricstest{}", Uuid::new_v4().simple());
+    sqlx::query("INSERT INTO youtube_videos (video_id, channel_id, title) VALUES ($1,$2,$3)")
+        .bind(&video_id)
+        .bind("UC1234567890123456789012")
+        .bind("Operational metrics integration test")
+        .execute(&pool)
+        .await
+        .expect("insert metrics fixture video");
+    sqlx::query("INSERT INTO event_outbox (video_id, payload, status, delivered_at) VALUES ($1,$2,'delivered',NOW())")
+        .bind(&video_id)
+        .bind(serde_json::json!({"video_id": video_id}))
+        .execute(&pool)
+        .await
+        .expect("insert delivered metrics fixture");
+
+    let metrics = sqlx::query(
+        "SELECT
+            COUNT(*) FILTER (WHERE status = 'pending')::BIGINT AS pending,
+            COUNT(*) FILTER (WHERE status = 'processing')::BIGINT AS processing,
+            COUNT(*) FILTER (WHERE status = 'delivered')::BIGINT AS delivered,
+            COUNT(*) FILTER (WHERE status = 'dead')::BIGINT AS dead,
+            COUNT(*) FILTER (WHERE status = 'processing'
+                AND (locked_at IS NULL OR locked_at < NOW() - INTERVAL '2 minutes'))::BIGINT AS stale_processing,
+            EXTRACT(EPOCH FROM (NOW() - MIN(created_at) FILTER (WHERE status = 'pending')))::DOUBLE PRECISION AS oldest_pending_seconds,
+            percentile_cont(0.50) WITHIN GROUP (
+                ORDER BY EXTRACT(EPOCH FROM (delivered_at - created_at))::DOUBLE PRECISION
+            ) FILTER (WHERE status = 'delivered' AND delivered_at >= NOW() - INTERVAL '24 hours') AS delivery_p50_seconds,
+            percentile_cont(0.95) WITHIN GROUP (
+                ORDER BY EXTRACT(EPOCH FROM (delivered_at - created_at))::DOUBLE PRECISION
+            ) FILTER (WHERE status = 'delivered' AND delivered_at >= NOW() - INTERVAL '24 hours') AS delivery_p95_seconds
+         FROM event_outbox"
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("execute operational metrics aggregate");
+
+    let delivered: i64 = metrics.try_get("delivered").expect("delivered count");
+    let p50: Option<f64> = metrics.try_get("delivery_p50_seconds").expect("p50 latency");
+    let p95: Option<f64> = metrics.try_get("delivery_p95_seconds").expect("p95 latency");
+    assert!(delivered >= 1);
+    assert!(p50.is_some());
+    assert!(p95.is_some());
+
+    sqlx::query("DELETE FROM youtube_videos WHERE video_id=$1")
+        .bind(video_id)
+        .execute(&pool)
+        .await
+        .expect("cleanup metrics fixtures");
+}
