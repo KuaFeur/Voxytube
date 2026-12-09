@@ -1,5 +1,6 @@
 mod settings;
 mod websub;
+mod workers;
 
 use axum::{
     extract::State,
@@ -11,7 +12,8 @@ use chrono::Utc;
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sqlx::{postgres::PgPoolOptions, FromRow};
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::sync::Notify;
 use tower_http::{limit::RequestBodyLimitLayer, trace::TraceLayer};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -21,6 +23,7 @@ pub struct AppState {
     pub db: sqlx::PgPool,
     pub config: settings::Settings,
     pub http: reqwest::Client,
+    pub delivery_notify: Arc<Notify>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,9 +73,9 @@ async fn main() -> anyhow::Result<()> {
         .timeout(Duration::from_secs(25))
         .build()?;
 
-    let state = AppState { db, config, http };
+    let state = AppState { db, config, http, delivery_notify: Arc::new(Notify::new()) };
     let app = Router::new()
-        .route("/healthz", get(health))
+        .route("/healthz", get(liveness))
         .route("/readyz", get(health))
         .route("/websub", get(websub::challenge).post(websub::notification))
         .route("/api/v1/channels", get(list_channels).post(add_channel))
@@ -83,9 +86,11 @@ async fn main() -> anyhow::Result<()> {
         .layer(RequestBodyLimitLayer::new(256 * 1024))
         .layer(TraceLayer::new_for_http());
 
-    tokio::spawn(subscription_worker(state.clone()));
-    tokio::spawn(rss_worker(state.clone()));
-    tokio::spawn(delivery_worker(state.clone()));
+    tokio::spawn(workers::subscription_worker(state.clone()));
+    tokio::spawn(workers::rss_worker(state.clone()));
+    for worker_id in 0..4 {
+        tokio::spawn(workers::delivery_worker(state.clone(), worker_id));
+    }
 
     let address = SocketAddr::from(([0, 0, 0, 0], state.config.port));
     let listener = tokio::net::TcpListener::bind(address).await?;
@@ -99,6 +104,10 @@ fn authorized(state: &AppState, headers: &axum::http::HeaderMap) -> bool {
     let Some(value) = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else { return false };
     let Some(token) = value.strip_prefix("Bearer ") else { return false };
     token.as_bytes().ct_eq(state.config.api_token.as_bytes()).into()
+}
+
+async fn liveness() -> (StatusCode, &'static str) {
+    (StatusCode::OK, "ok")
 }
 
 async fn health(State(state): State<AppState>) -> Result<(StatusCode, &'static str), StatusCode> {
@@ -127,15 +136,20 @@ async fn add_channel(
     let verify_token = hex::encode(verify);
     let topic = format!("https://www.youtube.com/xml/feeds/videos.xml?channel_id={channel_id}");
 
-    sqlx::query(
-        "INSERT INTO websub_subscriptions (channel_id, topic_url, callback_url, secret, verify_token, state, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,'pending',NOW(),NOW()) ON CONFLICT (channel_id) DO UPDATE SET topic_url=EXCLUDED.topic_url, callback_url=EXCLUDED.callback_url, secret=EXCLUDED.secret, verify_token=EXCLUDED.verify_token, state='pending', lease_expires_at=NULL, updated_at=NOW(), last_error=NULL"
+    let inserted = sqlx::query(
+        "INSERT INTO websub_subscriptions (channel_id, topic_url, callback_url, secret, verify_token, state, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,'pending',NOW(),NOW()-INTERVAL '5 minutes') ON CONFLICT (channel_id) DO UPDATE SET topic_url=EXCLUDED.topic_url, callback_url=EXCLUDED.callback_url, secret=EXCLUDED.secret, verify_token=EXCLUDED.verify_token, state='pending', lease_expires_at=NULL, updated_at=NOW()-INTERVAL '5 minutes', last_error=NULL, subscription_locked_until=NULL WHERE websub_subscriptions.state IN ('expired','failed') RETURNING state"
     ).bind(channel_id).bind(&topic).bind(&state.config.callback_url).bind(&secret).bind(&verify_token)
-     .execute(&state.db).await.map_err(|e| { error!(error=%e,"failed to store channel"); StatusCode::INTERNAL_SERVER_ERROR })?;
+     .fetch_optional(&state.db).await.map_err(|e| { error!(error=%e,"failed to store channel"); StatusCode::INTERNAL_SERVER_ERROR })?;
 
-    request_subscription(&state, channel_id, "subscribe").await;
+    let current_state = match inserted {
+        Some(row) => sqlx::Row::try_get::<String, _>(&row, "state").unwrap_or_else(|_| "pending".into()),
+        None => sqlx::query_scalar::<_, String>("SELECT state FROM websub_subscriptions WHERE channel_id=$1")
+            .bind(channel_id).fetch_one(&state.db).await
+            .map_err(|e| { error!(error=%e,"failed to read existing channel"); StatusCode::INTERNAL_SERVER_ERROR })?,
+    };
     Ok((StatusCode::ACCEPTED, Json(serde_json::json!({
-        "channel_id": channel_id, "state": "pending",
-        "topic_url": topic, "message": "Subscription requested; WebSub verification is asynchronous."
+        "channel_id": channel_id, "state": current_state,
+        "topic_url": topic, "message": "Subscription is queued or already exists; WebSub verification is asynchronous."
     }))))
 }
 
@@ -153,11 +167,10 @@ async fn remove_channel(
     axum::extract::Path(channel_id): axum::extract::Path<String>,
 ) -> Result<StatusCode, StatusCode> {
     if !authorized(&state, &headers) { return Err(StatusCode::UNAUTHORIZED); }
-    let result = sqlx::query("UPDATE websub_subscriptions SET state='unsubscribing', updated_at=NOW(), last_error=NULL WHERE channel_id=$1")
+    let result = sqlx::query("UPDATE websub_subscriptions SET state='unsubscribing', updated_at=NOW()-INTERVAL '5 minutes', subscription_locked_until=NULL, last_error=NULL WHERE channel_id=$1")
         .bind(&channel_id).execute(&state.db).await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if result.rows_affected() == 0 { return Ok(StatusCode::NO_CONTENT); }
-    request_subscription(&state, &channel_id, "unsubscribe").await;
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -332,7 +345,7 @@ async fn rss_worker(state: AppState) {
     }
 }
 
-async fn persist_video(state: &AppState, video: websub::VideoEntry, source: &str, enqueue: bool) -> anyhow::Result<()> {
+pub(crate) async fn persist_video(state: &AppState, video: websub::VideoEntry, source: &str, enqueue: bool) -> anyhow::Result<()> {
     let mut tx = state.db.begin().await?;
     let inserted = sqlx::query("INSERT INTO youtube_videos (video_id,channel_id,channel_title,title,published_at,updated_at,first_seen_at) VALUES ($1,$2,$3,$4,$5,$6,NOW()) ON CONFLICT(video_id) DO NOTHING")
         .bind(&video.video_id).bind(&video.channel_id).bind(&video.channel_title)
@@ -349,6 +362,9 @@ async fn persist_video(state: &AppState, video: websub::VideoEntry, source: &str
             .bind(&video.video_id).bind(serde_json::to_value(event)?).execute(&mut *tx).await?;
     }
     tx.commit().await?;
+    if inserted && enqueue {
+        state.delivery_notify.notify_one();
+    }
     Ok(())
 }
 
