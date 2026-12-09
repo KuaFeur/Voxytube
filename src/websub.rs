@@ -51,7 +51,7 @@ pub async fn challenge(State(state): State<AppState>, Query(query): Query<Challe
     }
     if mode == "subscribe" {
         let lease = query.lease_seconds.unwrap_or(86400).clamp(60, 31_536_000);
-        match sqlx::query("UPDATE websub_subscriptions SET state='active', lease_expires_at=NOW()+($2 * INTERVAL '1 second'), last_error=NULL, updated_at=NOW(), subscription_locked_until=NULL WHERE topic_url=$1 AND state IN ('pending','active') AND verify_token=$3")
+        match sqlx::query("UPDATE websub_subscriptions SET state='active', lease_expires_at=NOW()+($2 * INTERVAL '1 second'), last_error=NULL, updated_at=NOW(), subscription_locked_until=NULL, subscription_failures=0, subscription_next_attempt_at=NULL WHERE topic_url=$1 AND state IN ('pending','active') AND verify_token=$3")
             .bind(&topic).bind(lease).bind(token).execute(&state.db).await {
             Ok(result) if result.rows_affected() == 1 => {},
             Ok(_) => return (StatusCode::GONE, "subscription changed during challenge".into()),

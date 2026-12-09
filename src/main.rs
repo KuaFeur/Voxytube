@@ -154,7 +154,7 @@ async fn add_channel(
     let topic = format!("https://www.youtube.com/xml/feeds/videos.xml?channel_id={channel_id}");
 
     let inserted = sqlx::query(
-        "INSERT INTO websub_subscriptions (channel_id, topic_url, callback_url, secret, verify_token, state, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,'pending',NOW(),NOW()-INTERVAL '5 minutes') ON CONFLICT (channel_id) DO UPDATE SET topic_url=EXCLUDED.topic_url, callback_url=EXCLUDED.callback_url, secret=EXCLUDED.secret, verify_token=EXCLUDED.verify_token, state='pending', lease_expires_at=NULL, updated_at=NOW()-INTERVAL '5 minutes', last_error=NULL, subscription_locked_until=NULL, rss_locked_until=NULL, next_poll_at=NULL, poll_failures=0 WHERE websub_subscriptions.state IN ('expired','failed','unsubscribing') RETURNING state"
+        "INSERT INTO websub_subscriptions (channel_id, topic_url, callback_url, secret, verify_token, state, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,'pending',NOW(),NOW()-INTERVAL '5 minutes') ON CONFLICT (channel_id) DO UPDATE SET topic_url=EXCLUDED.topic_url, callback_url=EXCLUDED.callback_url, secret=EXCLUDED.secret, verify_token=EXCLUDED.verify_token, state='pending', lease_expires_at=NULL, updated_at=NOW()-INTERVAL '5 minutes', last_error=NULL, subscription_locked_until=NULL, subscription_next_attempt_at=NULL, subscription_failures=0, rss_locked_until=NULL, next_poll_at=NULL, poll_failures=0 WHERE websub_subscriptions.state IN ('expired','failed','unsubscribing') RETURNING state"
     ).bind(channel_id).bind(&topic).bind(&state.config.callback_url).bind(&secret).bind(&verify_token)
      .fetch_optional(&state.db).await.map_err(|e| { error!(error=%e,"failed to store channel"); StatusCode::INTERNAL_SERVER_ERROR })?;
 
@@ -184,7 +184,7 @@ async fn remove_channel(
     axum::extract::Path(channel_id): axum::extract::Path<String>,
 ) -> Result<StatusCode, StatusCode> {
     if !authorized(&state, &headers) { return Err(StatusCode::UNAUTHORIZED); }
-    let result = sqlx::query("UPDATE websub_subscriptions SET state='unsubscribing', updated_at=NOW()-INTERVAL '5 minutes', subscription_locked_until=NULL, rss_locked_until=NULL, last_error=NULL WHERE channel_id=$1")
+    let result = sqlx::query("UPDATE websub_subscriptions SET state='unsubscribing', updated_at=NOW()-INTERVAL '5 minutes', subscription_locked_until=NULL, subscription_next_attempt_at=NOW(), rss_locked_until=NULL, last_error=NULL WHERE channel_id=$1")
         .bind(&channel_id).execute(&state.db).await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if result.rows_affected() == 0 { return Ok(StatusCode::NO_CONTENT); }

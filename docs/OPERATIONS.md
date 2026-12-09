@@ -55,3 +55,6 @@ A process crash leaves the lease to expire; the next scheduler pass can reclaim 
 ## Delivery semantics
 
 VoxyTube persists a video and its outbox event in one PostgreSQL transaction. Delivery is at-least-once: a network timeout can occur after the receiver has accepted the request. The receiver should deduplicate using the `Idempotency-Key` header. Events that reach 20 failed attempts move to the `dead` state and require operator inspection.
+
+
+WebSub Hub requests use a separate retry schedule from RSS polling. Failed Hub requests honor a valid `Retry-After` value (seconds or HTTP date); otherwise they use exponential backoff with jitter, starting at 15 seconds and capped at one hour. A successful Hub acceptance or verification resets the failure counter. A request accepted asynchronously is still given a four-minute verification grace period before it is retried.

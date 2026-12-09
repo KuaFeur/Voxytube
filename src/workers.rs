@@ -14,6 +14,7 @@ struct SubscriptionJob {
     state: String,
     verify_token: Option<String>,
     lease_generation: i64,
+    failures: i32,
 }
 
 #[derive(FromRow)]
@@ -48,10 +49,13 @@ pub async fn subscription_worker(state: AppState) {
                 SELECT channel_id
                 FROM websub_subscriptions
                 WHERE (
-                    (state = 'pending' AND updated_at < NOW() - INTERVAL '4 minutes')
-                    OR (state = 'active' AND (lease_expires_at IS NULL OR lease_expires_at < NOW() + INTERVAL '12 hours')
-                        AND updated_at < NOW() - INTERVAL '4 minutes')
-                    OR (state = 'unsubscribing' AND updated_at < NOW() - INTERVAL '4 minutes')
+                    (subscription_next_attempt_at IS NOT NULL AND subscription_next_attempt_at <= NOW())
+                    OR (subscription_next_attempt_at IS NULL AND (
+                        (state = 'pending' AND updated_at < NOW() - INTERVAL '4 minutes')
+                        OR (state = 'active' AND (lease_expires_at IS NULL OR lease_expires_at < NOW() + INTERVAL '12 hours')
+                            AND updated_at < NOW() - INTERVAL '4 minutes')
+                        OR (state = 'unsubscribing' AND updated_at < NOW() - INTERVAL '4 minutes')
+                    ))
                 )
                 AND (subscription_locked_until IS NULL OR subscription_locked_until < NOW())
                 ORDER BY updated_at, channel_id
@@ -71,7 +75,7 @@ pub async fn subscription_worker(state: AppState) {
             FROM due
             WHERE subscriptions.channel_id = due.channel_id
             RETURNING subscriptions.channel_id, subscriptions.state, subscriptions.verify_token,
-                      subscriptions.subscription_lease_generation"
+                      subscriptions.subscription_lease_generation, subscriptions.subscription_failures"
         )
         .fetch_all(&state.db)
         .await;
@@ -91,7 +95,7 @@ pub async fn subscription_worker(state: AppState) {
         for job in jobs {
             let worker_state = state.clone();
             tasks.spawn(async move {
-                request_subscription(&worker_state, &job.channel_id, &job.state, job.verify_token, job.lease_generation).await;
+                request_subscription(&worker_state, &job.channel_id, &job.state, job.verify_token, job.lease_generation, job.failures).await;
             });
         }
         while let Some(result) = tasks.join_next().await {
@@ -108,6 +112,7 @@ async fn request_subscription(
     current_state: &str,
     verify: Option<String>,
     lease_generation: i64,
+    failures: i32,
 ) {
     let row = sqlx::query(
         "SELECT topic_url, secret FROM websub_subscriptions
@@ -126,7 +131,7 @@ async fn request_subscription(
         Ok(None) => return,
         Err(err) => {
             error!(channel_id, error = %err, "failed to load WebSub subscription");
-            release_subscription_lock(state, channel_id, Some(err.to_string()), current_state, verify.clone(), lease_generation).await;
+            release_subscription_lock(state, channel_id, Some(err.to_string()), current_state, verify.clone(), lease_generation, subscription_retry_delay(failures, None, 0)).await;
             return;
         }
     };
@@ -134,7 +139,8 @@ async fn request_subscription(
     let topic: String = match sqlx::Row::try_get(&row, "topic_url") {
         Ok(value) => value,
         Err(err) => {
-            release_subscription_lock(state, channel_id, Some(err.to_string()), current_state, verify.clone(), lease_generation).await;
+            let delay = subscription_retry_delay(failures, None, (rand::random::<u64>() % 20) as i64);
+            release_subscription_lock(state, channel_id, Some(err.to_string()), current_state, verify.clone(), lease_generation, delay).await;
             return;
         }
     };
@@ -165,7 +171,8 @@ async fn request_subscription(
         Ok(response) if response.status().is_success() => {
             let update = sqlx::query(
                 "UPDATE websub_subscriptions
-                 SET updated_at = NOW(), last_error = NULL, subscription_locked_until = NULL
+                 SET updated_at = NOW(), last_error = NULL, subscription_locked_until = NULL,
+                     subscription_failures = 0, subscription_next_attempt_at = NULL
                  WHERE channel_id = $1
                    AND state = $2
                    AND verify_token IS NOT DISTINCT FROM $3
@@ -177,9 +184,13 @@ async fn request_subscription(
             info!(channel_id, mode, "WebSub request accepted by hub");
         }
         Ok(response) => {
+            let retry_after = response.headers().get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| parse_retry_after(value, Utc::now()));
+            let delay = subscription_retry_delay(failures, retry_after, (rand::random::<u64>() % 20) as i64);
             let message = format!("hub returned HTTP {}", response.status());
-            warn!(channel_id, mode, error = %message, "WebSub request failed");
-            release_subscription_lock(state, channel_id, Some(message), current_state, verify.clone(), lease_generation).await;
+            warn!(channel_id, mode, retry_in_seconds = delay, error = %message, "WebSub request failed");
+            release_subscription_lock(state, channel_id, Some(message), current_state, verify.clone(), lease_generation, delay).await;
         }
         Err(err) => {
             warn!(channel_id, mode, error = %err, "WebSub request failed");
@@ -195,10 +206,13 @@ async fn release_subscription_lock(
     current_state: &str,
     verify_token: Option<String>,
     lease_generation: i64,
+    retry_delay: i64,
 ) {
     if let Err(err) = sqlx::query(
         "UPDATE websub_subscriptions
-         SET subscription_locked_until = NULL, updated_at = NOW(), last_error = $2
+         SET subscription_locked_until = NULL, updated_at = NOW(), last_error = $2,
+             subscription_failures = LEAST(subscription_failures + 1, 10),
+             subscription_next_attempt_at = NOW() + ($6 * INTERVAL '1 second')
          WHERE channel_id = $1
            AND state = $3
            AND verify_token IS NOT DISTINCT FROM $4
@@ -209,6 +223,7 @@ async fn release_subscription_lock(
     .bind(current_state)
     .bind(verify_token)
     .bind(lease_generation)
+    .bind(retry_delay)
     .execute(&state.db)
     .await {
         error!(channel_id, error = %err, "failed to release WebSub subscription lock");
@@ -571,6 +586,15 @@ async fn schedule_delivery_retry(
 }
 
 
+fn subscription_retry_delay(failures: i32, retry_after: Option<i64>, jitter: i64) -> i64 {
+    if let Some(retry_after) = retry_after {
+        return retry_after.clamp(1, 3600);
+    }
+    let exponent = failures.clamp(0, 7) as u32;
+    let base_delay = (15_i64 * 2_i64.pow(exponent)).min(3600);
+    base_delay.saturating_add(jitter.clamp(0, base_delay / 4)).min(3600)
+}
+
 fn should_enqueue_rss_video(
     published_at: Option<DateTime<Utc>>,
     updated_at: Option<DateTime<Utc>>,
@@ -601,6 +625,15 @@ fn delivery_retry_delay(attempts: i32, retry_after: Option<i64>, jitter: i64) ->
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn subscription_retry_backoff_is_bounded_and_honors_retry_after() {
+        assert_eq!(subscription_retry_delay(0, None, 0), 15);
+        assert_eq!(subscription_retry_delay(3, None, 10), 130);
+        assert_eq!(subscription_retry_delay(20, None, 10_000), 3600);
+        assert_eq!(subscription_retry_delay(2, Some(90), 0), 90);
+        assert_eq!(subscription_retry_delay(2, Some(7200), 0), 3600);
+    }
 
     #[test]
     fn unknown_rss_dates_are_not_silently_discarded() {

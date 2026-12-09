@@ -75,6 +75,22 @@ async fn migrations_and_outbox_are_idempotent() {
         .expect("requeue dead event");
     assert_eq!(retried.rows_affected(), 1);
 
+    for column in ["subscription_failures", "subscription_next_attempt_at"] {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = 'websub_subscriptions'
+                  AND column_name = $1
+            )"
+        )
+        .bind(column)
+        .fetch_one(&pool)
+        .await
+        .expect("check WebSub retry column");
+        assert!(exists, "missing WebSub retry column {column}");
+    }
+
     let channel_id = format!("UC{}", Uuid::new_v4().simple());
     let topic = format!("https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}");
     sqlx::query("INSERT INTO websub_subscriptions (channel_id, topic_url, callback_url, verify_token) VALUES ($1,$2,$3,$4)")
