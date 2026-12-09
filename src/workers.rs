@@ -75,7 +75,7 @@ pub async fn subscription_worker(state: AppState) {
             FROM due
             WHERE subscriptions.channel_id = due.channel_id
             RETURNING subscriptions.channel_id, subscriptions.state, subscriptions.verify_token,
-                      subscriptions.subscription_lease_generation, subscriptions.subscription_failures"
+                      subscriptions.subscription_lease_generation, subscriptions.subscription_failures AS failures"
         )
         .fetch_all(&state.db)
         .await;
@@ -193,8 +193,9 @@ async fn request_subscription(
             release_subscription_lock(state, channel_id, Some(message), current_state, verify.clone(), lease_generation, delay).await;
         }
         Err(err) => {
-            warn!(channel_id, mode, error = %err, "WebSub request failed");
-            release_subscription_lock(state, channel_id, Some(err.to_string()), current_state, verify.clone(), lease_generation).await;
+            let delay = subscription_retry_delay(failures, None, (rand::random::<u64>() % 20) as i64);
+            warn!(channel_id, mode, retry_in_seconds = delay, error = %err, "WebSub request failed");
+            release_subscription_lock(state, channel_id, Some(err.to_string()), current_state, verify.clone(), lease_generation, delay).await;
         }
     }
 }
