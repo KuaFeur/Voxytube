@@ -222,8 +222,22 @@ async fn retry_event(
     Ok(StatusCode::ACCEPTED)
 }
 
-pub(crate) async fn persist_video(state: &AppState, video: websub::VideoEntry, source: &str, enqueue: bool) -> anyhow::Result<()> {
+pub(crate) async fn persist_video(state: &AppState, video: websub::VideoEntry, source: &str, enqueue: bool, expected_verify_token: Option<String>) -> anyhow::Result<()> {
     let mut tx = state.db.begin().await?;
+    let subscription_state = sqlx::query_scalar::<_, String>(
+        "SELECT state FROM websub_subscriptions
+         WHERE channel_id = $1 AND verify_token IS NOT DISTINCT FROM $2
+           AND state IN ('active', 'pending')
+         FOR SHARE"
+    )
+    .bind(&video.channel_id)
+    .bind(&expected_verify_token)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if subscription_state.is_none() {
+        tx.rollback().await?;
+        return Ok(());
+    }
     let inserted = sqlx::query("INSERT INTO youtube_videos (video_id,channel_id,channel_title,title,published_at,updated_at,first_seen_at) VALUES ($1,$2,$3,$4,$5,$6,NOW()) ON CONFLICT(video_id) DO NOTHING")
         .bind(&video.video_id).bind(&video.channel_id).bind(&video.channel_title)
         .bind(&video.title).bind(video.published_at.clone()).bind(video.updated_at.clone())
