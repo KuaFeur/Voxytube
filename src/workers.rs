@@ -477,14 +477,16 @@ async fn deliver_event(state: &AppState, worker_id: usize, job: DeliveryJob) {
             if let Err(err) = sqlx::query(
                 "UPDATE event_outbox
                  SET status = 'delivered', delivered_at = NOW(), last_error = NULL, locked_at = NULL
-                 WHERE id = $1 AND status = 'processing'"
+                 WHERE id = $1 AND status = 'processing' AND attempts = $2"
             )
             .bind(job.id)
+            .bind(job.attempts)
             .execute(&state.db)
             .await {
                 error!(worker_id, event_id = job.id, error = %err, "failed to mark webhook event delivered");
             } else {
-                info!(worker_id, event_id = job.id, "event delivered to destination");
+                info!(worker_id, event_id = job.id, "webhook delivery result recorded if lease is current");
+            }
             }
         }
         Ok(response) => {
@@ -516,12 +518,13 @@ async fn schedule_delivery_retry(
          SET status = $2, last_error = $3,
              next_attempt_at = NOW() + ($4 * INTERVAL '1 second'),
              locked_at = NULL
-         WHERE id = $1 AND status = 'processing'"
+         WHERE id = $1 AND status = 'processing' AND attempts = $5"
     )
     .bind(job.id)
     .bind(status)
     .bind(&message)
     .bind(delay)
+    .bind(job.attempts)
     .execute(&state.db)
     .await {
         error!(worker_id, event_id = job.id, error = %err, "failed to schedule webhook retry");
