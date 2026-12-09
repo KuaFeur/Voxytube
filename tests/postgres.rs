@@ -108,3 +108,77 @@ async fn migrations_and_outbox_are_idempotent() {
         .await
         .expect("cleanup test data");
 }
+
+#[tokio::test]
+async fn concurrent_outbox_claims_skip_locked_rows() {
+    let database_url = std::env::var("DATABASE_URL")
+        .expect("DATABASE_URL must point to the CI PostgreSQL service");
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&database_url)
+        .await
+        .expect("connect to PostgreSQL");
+
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("apply VoxyTube migrations");
+
+    let channel_id = format!("UC{}", Uuid::new_v4().simple());
+    let video_ids = [
+        format!("claimtest{}", Uuid::new_v4().simple()),
+        format!("claimtest{}", Uuid::new_v4().simple()),
+    ];
+
+    for video_id in &video_ids {
+        sqlx::query("INSERT INTO youtube_videos (video_id, channel_id, title) VALUES ($1,$2,$3)")
+            .bind(video_id)
+            .bind(&channel_id)
+            .bind("Concurrent outbox claim test")
+            .execute(&pool)
+            .await
+            .expect("insert test video");
+        sqlx::query("INSERT INTO event_outbox (video_id, payload) VALUES ($1,$2)")
+            .bind(video_id)
+            .bind(serde_json::json!({"video_id": video_id}))
+            .execute(&pool)
+            .await
+            .expect("insert test outbox event");
+    }
+
+    let claim_sql = "WITH candidate AS (
+        SELECT id FROM event_outbox
+        WHERE status = 'pending' AND next_attempt_at <= NOW()
+        ORDER BY id
+        FOR UPDATE SKIP LOCKED
+        LIMIT 1
+    )
+    UPDATE event_outbox AS events
+    SET status = 'processing', locked_at = NOW(), attempts = attempts + 1
+    FROM candidate
+    WHERE events.id = candidate.id
+    RETURNING events.id";
+
+    let mut first_tx = pool.begin().await.expect("begin first claim transaction");
+    let first_id: i64 = sqlx::query_scalar(claim_sql)
+        .fetch_one(&mut *first_tx)
+        .await
+        .expect("first worker claims an event");
+
+    let mut second_tx = pool.begin().await.expect("begin second claim transaction");
+    let second_id: i64 = sqlx::query_scalar(claim_sql)
+        .fetch_one(&mut *second_tx)
+        .await
+        .expect("second worker claims another event");
+
+    assert_ne!(first_id, second_id, "workers must not claim the same event");
+
+    first_tx.commit().await.expect("commit first claim");
+    second_tx.commit().await.expect("commit second claim");
+
+    sqlx::query("DELETE FROM youtube_videos WHERE video_id = ANY($1)")
+        .bind(&video_ids)
+        .execute(&pool)
+        .await
+        .expect("cleanup concurrent claim test data");
+}
