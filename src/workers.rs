@@ -13,6 +13,7 @@ struct SubscriptionJob {
     channel_id: String,
     state: String,
     verify_token: Option<String>,
+    lease_generation: i64,
 }
 
 #[derive(FromRow)]
@@ -23,6 +24,7 @@ struct RssJob {
     last_modified: Option<String>,
     created_at: DateTime<Utc>,
     verify_token: Option<String>,
+    lease_generation: i64,
 }
 
 #[derive(FromRow)]
@@ -57,10 +59,12 @@ pub async fn subscription_worker(state: AppState) {
                 LIMIT 10
             )
             UPDATE websub_subscriptions AS subscriptions
-            SET subscription_locked_until = NOW() + INTERVAL '1 minute'
+            SET subscription_locked_until = NOW() + INTERVAL '1 minute',
+                subscription_lease_generation = subscriptions.subscription_lease_generation + 1
             FROM due
             WHERE subscriptions.channel_id = due.channel_id
-            RETURNING subscriptions.channel_id, subscriptions.state, subscriptions.verify_token"
+            RETURNING subscriptions.channel_id, subscriptions.state, subscriptions.verify_token,
+                      subscriptions.subscription_lease_generation"
         )
         .fetch_all(&state.db)
         .await;
@@ -80,7 +84,7 @@ pub async fn subscription_worker(state: AppState) {
         for job in jobs {
             let worker_state = state.clone();
             tasks.spawn(async move {
-                request_subscription(&worker_state, &job.channel_id, &job.state, job.verify_token).await;
+                request_subscription(&worker_state, &job.channel_id, &job.state, job.verify_token, job.lease_generation).await;
             });
         }
         while let Some(result) = tasks.join_next().await {
@@ -96,14 +100,17 @@ async fn request_subscription(
     channel_id: &str,
     current_state: &str,
     verify: Option<String>,
+    lease_generation: i64,
 ) {
     let row = sqlx::query(
         "SELECT topic_url, secret FROM websub_subscriptions
-         WHERE channel_id = $1 AND state = $2 AND verify_token IS NOT DISTINCT FROM $3"
+         WHERE channel_id = $1 AND state = $2 AND verify_token IS NOT DISTINCT FROM $3
+           AND subscription_lease_generation = $4"
     )
     .bind(channel_id)
     .bind(current_state)
     .bind(&verify)
+    .bind(lease_generation)
     .fetch_optional(&state.db)
     .await;
 
@@ -112,7 +119,7 @@ async fn request_subscription(
         Ok(None) => return,
         Err(err) => {
             error!(channel_id, error = %err, "failed to load WebSub subscription");
-            release_subscription_lock(state, channel_id, Some(err.to_string()), current_state, verify.clone()).await;
+            release_subscription_lock(state, channel_id, Some(err.to_string()), current_state, verify.clone(), lease_generation).await;
             return;
         }
     };
@@ -120,7 +127,7 @@ async fn request_subscription(
     let topic: String = match sqlx::Row::try_get(&row, "topic_url") {
         Ok(value) => value,
         Err(err) => {
-            release_subscription_lock(state, channel_id, Some(err.to_string()), current_state, verify.clone()).await;
+            release_subscription_lock(state, channel_id, Some(err.to_string()), current_state, verify.clone(), lease_generation).await;
             return;
         }
     };
@@ -154,8 +161,9 @@ async fn request_subscription(
                  SET updated_at = NOW(), last_error = NULL, subscription_locked_until = NULL
                  WHERE channel_id = $1
                    AND state = $2
-                   AND verify_token IS NOT DISTINCT FROM $3"
-            ).bind(channel_id).bind(current_state).bind(&verify).execute(&state.db).await;
+                   AND verify_token IS NOT DISTINCT FROM $3
+                   AND subscription_lease_generation = $4"
+            ).bind(channel_id).bind(current_state).bind(&verify).bind(lease_generation).execute(&state.db).await;
             if let Err(err) = update {
                 error!(channel_id, error = %err, "failed to record accepted WebSub request");
             }
@@ -164,11 +172,11 @@ async fn request_subscription(
         Ok(response) => {
             let message = format!("hub returned HTTP {}", response.status());
             warn!(channel_id, mode, error = %message, "WebSub request failed");
-            release_subscription_lock(state, channel_id, Some(message), current_state, verify.clone()).await;
+            release_subscription_lock(state, channel_id, Some(message), current_state, verify.clone(), lease_generation).await;
         }
         Err(err) => {
             warn!(channel_id, mode, error = %err, "WebSub request failed");
-            release_subscription_lock(state, channel_id, Some(err.to_string()), current_state, verify.clone()).await;
+            release_subscription_lock(state, channel_id, Some(err.to_string()), current_state, verify.clone(), lease_generation).await;
         }
     }
 }
@@ -179,18 +187,21 @@ async fn release_subscription_lock(
     message: Option<String>,
     current_state: &str,
     verify_token: Option<String>,
+    lease_generation: i64,
 ) {
     if let Err(err) = sqlx::query(
         "UPDATE websub_subscriptions
          SET subscription_locked_until = NULL, updated_at = NOW(), last_error = $2
          WHERE channel_id = $1
            AND state = $3
-           AND verify_token IS NOT DISTINCT FROM $4"
+           AND verify_token IS NOT DISTINCT FROM $4
+           AND subscription_lease_generation = $5"
     )
     .bind(channel_id)
     .bind(message)
     .bind(current_state)
     .bind(verify_token)
+    .bind(lease_generation)
     .execute(&state.db)
     .await {
         error!(channel_id, error = %err, "failed to release WebSub subscription lock");
@@ -220,11 +231,13 @@ pub async fn rss_worker(state: AppState) {
                 LIMIT $1
             )
             UPDATE websub_subscriptions AS subscriptions
-            SET rss_locked_until = NOW() + INTERVAL '90 seconds'
+            SET rss_locked_until = NOW() + INTERVAL '90 seconds',
+                rss_lease_generation = subscriptions.rss_lease_generation + 1
             FROM due
             WHERE subscriptions.channel_id = due.channel_id
             RETURNING subscriptions.channel_id, subscriptions.topic_url,
-                      subscriptions.etag, subscriptions.last_modified, subscriptions.created_at, subscriptions.verify_token"
+                      subscriptions.etag, subscriptions.last_modified, subscriptions.created_at, subscriptions.verify_token,
+                      subscriptions.rss_lease_generation"
         )
         .bind(RSS_BATCH_SIZE)
         .fetch_all(&state.db)
@@ -269,7 +282,7 @@ async fn process_rss_feed(state: AppState, job: RssJob, interval_seconds: u64) {
     let response = match request.send().await {
         Ok(response) => response,
         Err(err) => {
-            record_rss_failure(&state, &job.channel_id, job.verify_token.clone(), err.to_string()).await;
+            record_rss_failure(&state, &job.channel_id, job.verify_token.clone(), job.lease_generation, err.to_string()).await;
             return;
         }
     };
@@ -281,11 +294,13 @@ async fn process_rss_feed(state: AppState, job: RssJob, interval_seconds: u64) {
                  next_poll_at = NOW() + ($2 * INTERVAL '1 second'),
                  rss_locked_until = NULL
              WHERE channel_id = $1 AND verify_token IS NOT DISTINCT FROM $3
-               AND state IN ('active', 'pending')"
+               AND state IN ('active', 'pending')
+               AND rss_lease_generation = $4"
         )
         .bind(&job.channel_id)
         .bind(interval_seconds as i64)
         .bind(&job.verify_token)
+        .bind(job.lease_generation)
         .execute(&state.db)
         .await;
         if let Err(err) = result {
@@ -295,12 +310,12 @@ async fn process_rss_feed(state: AppState, job: RssJob, interval_seconds: u64) {
     }
 
     if !response.status().is_success() {
-        record_rss_failure(&state, &job.channel_id, job.verify_token.clone(), format!("RSS HTTP {}", response.status())).await;
+        record_rss_failure(&state, &job.channel_id, job.verify_token.clone(), job.lease_generation, format!("RSS HTTP {}", response.status())).await;
         return;
     }
 
     if response.content_length().is_some_and(|length| length > RSS_BODY_LIMIT as u64) {
-        record_rss_failure(&state, &job.channel_id, job.verify_token.clone(), "RSS response exceeded 1 MiB".into()).await;
+        record_rss_failure(&state, &job.channel_id, job.verify_token.clone(), job.lease_generation, "RSS response exceeded 1 MiB".into()).await;
         return;
     }
 
@@ -315,14 +330,14 @@ async fn process_rss_feed(state: AppState, job: RssJob, interval_seconds: u64) {
         match response.chunk().await {
             Ok(Some(chunk)) => {
                 if body.len().saturating_add(chunk.len()) > RSS_BODY_LIMIT {
-                    record_rss_failure(&state, &job.channel_id, job.verify_token.clone(), "RSS response exceeded 1 MiB".into()).await;
+                    record_rss_failure(&state, &job.channel_id, job.verify_token.clone(), job.lease_generation, "RSS response exceeded 1 MiB".into()).await;
                     return;
                 }
                 body.extend_from_slice(&chunk);
             }
             Ok(None) => break,
             Err(err) => {
-                record_rss_failure(&state, &job.channel_id, job.verify_token.clone(), err.to_string()).await;
+                record_rss_failure(&state, &job.channel_id, job.verify_token.clone(), job.lease_generation, err.to_string()).await;
                 return;
             }
         }
@@ -331,7 +346,7 @@ async fn process_rss_feed(state: AppState, job: RssJob, interval_seconds: u64) {
     let xml = match std::str::from_utf8(&body) {
         Ok(xml) => xml,
         Err(err) => {
-            record_rss_failure(&state, &job.channel_id, job.verify_token.clone(), err.to_string()).await;
+            record_rss_failure(&state, &job.channel_id, job.verify_token.clone(), job.lease_generation, err.to_string()).await;
             return;
         }
     };
@@ -339,7 +354,7 @@ async fn process_rss_feed(state: AppState, job: RssJob, interval_seconds: u64) {
     let videos = match websub::parse_atom_entries(xml) {
         Ok(videos) => videos,
         Err(err) => {
-            record_rss_failure(&state, &job.channel_id, job.verify_token.clone(), err.to_string()).await;
+            record_rss_failure(&state, &job.channel_id, job.verify_token.clone(), job.lease_generation, err.to_string()).await;
             return;
         }
     };
@@ -351,9 +366,9 @@ async fn process_rss_feed(state: AppState, job: RssJob, interval_seconds: u64) {
         // Unknown publication dates must not silently poison deduplication:
         // a later WebSub delivery would otherwise be discarded as a duplicate.
         let should_enqueue = should_enqueue_rss_video(video.published_at.clone(), video.updated_at.clone(), job.created_at.clone());
-        if let Err(err) = persist_video(&state, video, "rss", should_enqueue, job.verify_token.clone()).await {
+        if let Err(err) = persist_video(&state, video, "rss", should_enqueue, job.verify_token.clone(), Some(job.lease_generation)).await {
             error!(channel_id = %job.channel_id, error = %err, "failed to persist RSS video");
-            record_rss_failure(&state, &job.channel_id, job.verify_token.clone(), err.to_string()).await;
+            record_rss_failure(&state, &job.channel_id, job.verify_token.clone(), job.lease_generation, err.to_string()).await;
             return;
         }
     }
@@ -365,13 +380,15 @@ async fn process_rss_feed(state: AppState, job: RssJob, interval_seconds: u64) {
              next_poll_at = NOW() + ($4 * INTERVAL '1 second'),
              rss_locked_until = NULL
          WHERE channel_id = $1 AND verify_token IS NOT DISTINCT FROM $5
-           AND state IN ('active', 'pending')"
+           AND state IN ('active', 'pending')
+           AND rss_lease_generation = $6"
     )
     .bind(&job.channel_id)
     .bind(new_etag)
     .bind(new_modified)
     .bind(interval_seconds as i64)
     .bind(&job.verify_token)
+    .bind(job.lease_generation)
     .execute(&state.db)
     .await;
 
@@ -380,7 +397,7 @@ async fn process_rss_feed(state: AppState, job: RssJob, interval_seconds: u64) {
     }
 }
 
-async fn record_rss_failure(state: &AppState, channel_id: &str, verify_token: Option<String>, message: String) {
+async fn record_rss_failure(state: &AppState, channel_id: &str, verify_token: Option<String>, lease_generation: i64, message: String) {
     let result = sqlx::query(
         "UPDATE websub_subscriptions
          SET poll_failures = LEAST(poll_failures + 1, 10),
@@ -388,11 +405,13 @@ async fn record_rss_failure(state: &AppState, channel_id: &str, verify_token: Op
              next_poll_at = NOW() + LEAST(3600, (30 * power(2, LEAST(poll_failures, 7)))::int) * INTERVAL '1 second',
              rss_locked_until = NULL
          WHERE channel_id = $1 AND verify_token IS NOT DISTINCT FROM $3
-           AND state IN ('active', 'pending')"
+           AND state IN ('active', 'pending')
+           AND rss_lease_generation = $4"
     )
     .bind(channel_id)
     .bind(&message)
     .bind(verify_token)
+    .bind(lease_generation)
     .execute(&state.db)
     .await;
 
