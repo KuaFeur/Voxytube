@@ -13,7 +13,7 @@ use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sqlx::{postgres::PgPoolOptions, FromRow};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 use tower_http::{limit::RequestBodyLimitLayer, trace::TraceLayer};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
@@ -24,6 +24,7 @@ pub struct AppState {
     pub config: settings::Settings,
     pub http: reqwest::Client,
     pub delivery_notify: Arc<Notify>,
+    pub shutdown_rx: watch::Receiver<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,7 +74,8 @@ async fn main() -> anyhow::Result<()> {
         .timeout(Duration::from_secs(25))
         .build()?;
 
-    let state = AppState { db, config, http, delivery_notify: Arc::new(Notify::new()) };
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let state = AppState { db, config, http, delivery_notify: Arc::new(Notify::new()), shutdown_rx };
     let app = Router::new()
         .route("/healthz", get(liveness))
         .route("/readyz", get(health))
@@ -86,16 +88,30 @@ async fn main() -> anyhow::Result<()> {
         .layer(RequestBodyLimitLayer::new(256 * 1024))
         .layer(TraceLayer::new_for_http());
 
-    tokio::spawn(workers::subscription_worker(state.clone()));
-    tokio::spawn(workers::rss_worker(state.clone()));
-    for worker_id in 0..4 {
-        tokio::spawn(workers::delivery_worker(state.clone(), worker_id));
-    }
-
     let address = SocketAddr::from(([0, 0, 0, 0], state.config.port));
     let listener = tokio::net::TcpListener::bind(address).await?;
+    let mut worker_handles = vec![
+        tokio::spawn(workers::subscription_worker(state.clone())),
+        tokio::spawn(workers::rss_worker(state.clone())),
+    ];
+    for worker_id in 0..4 {
+        worker_handles.push(tokio::spawn(workers::delivery_worker(state.clone(), worker_id)));
+    }
+
     info!(%address, "VoxyTube HTTP server started");
-    axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
+    let server_result = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await;
+
+    let _ = shutdown_tx.send(true);
+    info!("waiting for background workers to finish");
+    for handle in worker_handles {
+        if let Err(err) = handle.await {
+            error!(error = %err, "background worker failed during shutdown");
+        }
+    }
+    info!("all background workers stopped");
+    server_result?;
     Ok(())
 }
 
