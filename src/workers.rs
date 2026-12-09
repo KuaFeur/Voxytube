@@ -341,7 +341,7 @@ async fn process_rss_feed(state: AppState, job: RssJob, interval_seconds: u64) {
         // Unknown publication dates must not silently poison deduplication:
         // a later WebSub delivery would otherwise be discarded as a duplicate.
         let should_enqueue = should_enqueue_rss_video(video.published_at.clone(), video.updated_at.clone(), job.created_at.clone());
-        if let Err(err) = persist_video(&state, video, "rss", should_enqueue).await {
+        if let Err(err) = persist_video(&state, video, "rss", should_enqueue, job.verify_token.clone()).await {
             error!(channel_id = %job.channel_id, error = %err, "failed to persist RSS video");
             record_rss_failure(&state, &job.channel_id, job.verify_token.clone(), err.to_string()).await;
             return;
