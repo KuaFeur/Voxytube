@@ -379,7 +379,7 @@ pub async fn delivery_worker(state: AppState, worker_id: usize) {
                 FROM event_outbox
                 WHERE (
                     status = 'pending'
-                    OR (status = 'processing' AND locked_at < NOW() - INTERVAL '2 minutes')
+                    OR (status = 'processing' AND (locked_at IS NULL OR locked_at < NOW() - INTERVAL '2 minutes'))
                 )
                   AND next_attempt_at <= NOW()
                 ORDER BY id
