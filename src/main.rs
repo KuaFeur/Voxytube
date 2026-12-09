@@ -83,6 +83,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/channels", get(list_channels).post(add_channel))
         .route("/api/v1/channels/{channel_id}", delete(remove_channel))
         .route("/api/v1/events", get(list_events))
+        .route("/api/v1/metrics", get(metrics))
         .route("/api/v1/events/{event_id}/retry", post(retry_event))
         .with_state(state.clone())
         .layer(RequestBodyLimitLayer::new(256 * 1024))
@@ -222,6 +223,71 @@ async fn list_events(
         summary.insert(status, serde_json::json!(count));
     }
     Ok(Json(serde_json::json!({"counts": summary, "recent": rows})))
+}
+
+async fn metrics(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !authorized(&state, &headers) { return Err(StatusCode::UNAUTHORIZED); }
+
+    let row = sqlx::query(
+        "SELECT
+            COUNT(*) FILTER (WHERE status = 'pending')::BIGINT AS pending,
+            COUNT(*) FILTER (WHERE status = 'processing')::BIGINT AS processing,
+            COUNT(*) FILTER (WHERE status = 'delivered')::BIGINT AS delivered,
+            COUNT(*) FILTER (WHERE status = 'dead')::BIGINT AS dead,
+            COUNT(*) FILTER (WHERE status = 'processing'
+                AND (locked_at IS NULL OR locked_at < NOW() - INTERVAL '2 minutes'))::BIGINT AS stale_processing,
+            EXTRACT(EPOCH FROM (NOW() - MIN(created_at) FILTER (WHERE status = 'pending')))::DOUBLE PRECISION AS oldest_pending_seconds,
+            percentile_cont(0.50) WITHIN GROUP (
+                ORDER BY EXTRACT(EPOCH FROM (delivered_at - created_at))
+            ) FILTER (WHERE status = 'delivered' AND delivered_at >= NOW() - INTERVAL '24 hours') AS delivery_p50_seconds,
+            percentile_cont(0.95) WITHIN GROUP (
+                ORDER BY EXTRACT(EPOCH FROM (delivered_at - created_at))
+            ) FILTER (WHERE status = 'delivered' AND delivered_at >= NOW() - INTERVAL '24 hours') AS delivery_p95_seconds
+         FROM event_outbox"
+    )
+    .fetch_one(&state.db)
+    .await
+    .map_err(|err| {
+        error!(error = %err, "failed to query VoxyTube metrics");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+
+    let subscriptions = sqlx::query(
+        "SELECT state, COUNT(*)::BIGINT AS count
+         FROM websub_subscriptions
+         GROUP BY state"
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|err| {
+        error!(error = %err, "failed to query subscription metrics");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+
+    let mut subscription_counts = serde_json::Map::new();
+    for subscription in subscriptions {
+        let state_name: String = sqlx::Row::try_get(&subscription, "state").unwrap_or_default();
+        let count: i64 = sqlx::Row::try_get(&subscription, "count").unwrap_or_default();
+        subscription_counts.insert(state_name, serde_json::json!(count));
+    }
+
+    use sqlx::Row;
+    Ok(Json(serde_json::json!({
+        "outbox": {
+            "pending": row.try_get::<i64, _>("pending").unwrap_or_default(),
+            "processing": row.try_get::<i64, _>("processing").unwrap_or_default(),
+            "delivered": row.try_get::<i64, _>("delivered").unwrap_or_default(),
+            "dead": row.try_get::<i64, _>("dead").unwrap_or_default(),
+            "stale_processing": row.try_get::<i64, _>("stale_processing").unwrap_or_default(),
+            "oldest_pending_seconds": row.try_get::<Option<f64>, _>("oldest_pending_seconds").ok().flatten(),
+            "delivery_p50_seconds_24h": row.try_get::<Option<f64>, _>("delivery_p50_seconds").ok().flatten(),
+            "delivery_p95_seconds_24h": row.try_get::<Option<f64>, _>("delivery_p95_seconds").ok().flatten()
+        },
+        "subscriptions": subscription_counts
+    })))
 }
 
 async fn retry_event(
