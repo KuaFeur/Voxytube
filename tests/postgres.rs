@@ -201,6 +201,26 @@ async fn operational_metrics_query_handles_delivery_percentiles() {
         .await
         .expect("apply VoxyTube migrations");
 
+    for index_name in [
+        "idx_event_outbox_pending_metrics",
+        "idx_event_outbox_processing_metrics",
+        "idx_event_outbox_delivered_metrics",
+        "idx_event_outbox_dead_metrics",
+        "idx_event_outbox_claim_order",
+    ] {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM pg_indexes
+                WHERE schemaname = current_schema() AND indexname = $1
+            )"
+        )
+        .bind(index_name)
+        .fetch_one(&pool)
+        .await
+        .expect("check outbox metrics index");
+        assert!(exists, "missing expected index {index_name}");
+    }
+
     let video_id = format!("metricstest{}", Uuid::new_v4().simple());
     sqlx::query("INSERT INTO youtube_videos (video_id, channel_id, title) VALUES ($1,$2,$3)")
         .bind(&video_id)
