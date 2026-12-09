@@ -311,9 +311,62 @@ async fn stale_delivery_attempt_cannot_overwrite_a_reclaimed_event() {
         .expect("read current attempt");
     assert_eq!(current_attempt, 2);
 
-    sqlx::query("DELETE FROM youtube_videos WHERE video_id=$1")
-        .bind(video_id)
+    let stale_retry = sqlx::query(
+        "UPDATE event_outbox
+         SET status='pending', next_attempt_at=NOW()+INTERVAL '30 seconds', locked_at=NULL
+         WHERE id=$1 AND status='processing' AND attempts=$2"
+    )
+    .bind(event_id)
+    .bind(1_i32)
+    .execute(&pool)
+    .await
+    .expect("execute stale retry");
+    assert_eq!(stale_retry.rows_affected(), 0, "an older worker must not reschedule a newer lease");
+
+    let current_status: String = sqlx::query_scalar("SELECT status FROM event_outbox WHERE id=$1")
+        .bind(event_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read current status");
+    assert_eq!(current_status, "processing");
+
+    let null_lock_video = format!("nulllease{}", Uuid::new_v4().simple());
+    sqlx::query("INSERT INTO youtube_videos (video_id, channel_id, title) VALUES ($1,$2,$3)")
+        .bind(&null_lock_video)
+        .bind(&channel_id)
+        .bind("Null lease recovery test")
         .execute(&pool)
         .await
-        .expect("cleanup fencing fixture");
+        .expect("insert null lease fixture video");
+    let null_lock_event: i64 = sqlx::query_scalar(
+        "INSERT INTO event_outbox (video_id, payload, status, attempts, locked_at) VALUES ($1,$2,'processing',3,NULL) RETURNING id"
+    )
+    .bind(&null_lock_video)
+    .bind(serde_json::json!({"video_id": null_lock_video}))
+    .fetch_one(&pool)
+    .await
+    .expect("insert processing event with null lease");
+
+    let recovered_null_lock = sqlx::query(
+        "UPDATE event_outbox SET attempts=attempts+1, locked_at=NOW()
+         WHERE id=$1 AND status='processing' AND (locked_at IS NULL OR locked_at < NOW()-INTERVAL '2 minutes')"
+    )
+    .bind(null_lock_event)
+    .execute(&pool)
+    .await
+    .expect("recover processing event with null lease");
+    assert_eq!(recovered_null_lock.rows_affected(), 1);
+
+    let recovered_attempt: i32 = sqlx::query_scalar("SELECT attempts FROM event_outbox WHERE id=$1")
+        .bind(null_lock_event)
+        .fetch_one(&pool)
+        .await
+        .expect("read recovered attempt");
+    assert_eq!(recovered_attempt, 4);
+
+    sqlx::query("DELETE FROM youtube_videos WHERE video_id = ANY($1)")
+        .bind(&[video_id, null_lock_video][..])
+        .execute(&pool)
+        .await
+        .expect("cleanup fencing fixtures");
 }
