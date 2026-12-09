@@ -50,7 +50,7 @@ Send the same `Authorization: Bearer $API_TOKEN` header used by the management A
 
 RSS polling and WebSub subscription jobs use PostgreSQL lease deadlines plus monotonic fencing generations. Every successful claim increments its generation. A worker must present the generation it received when persisting RSS entries, updating feed cursors, recording poll failures, or releasing a subscription lock. If its lease expires and another worker claims the job, writes from the older worker affect zero rows and cannot overwrite the newer worker's state.
 
-A process crash leaves the lease to expire; the next scheduler pass can reclaim it. This fencing protects database state, but it cannot cancel an HTTP request already accepted by an external WebSub Hub. A late Hub challenge is separately checked against the current verification token and subscription state.
+A process crash leaves the lease to expire; the next scheduler pass can reclaim it. This fencing protects database state, but it cannot cancel an HTTP request already accepted by an external WebSub Hub. A late Hub challenge is separately checked against the current verification token and subscription state. Incoming video notifications are authenticated with the subscription's HMAC secret instead: rotating a Hub challenge token during renewal does not invalidate already-signed notifications, while replacing the subscription secret on re-registration rejects notifications from the previous subscription incarnation.
 
 ## Delivery semantics
 
