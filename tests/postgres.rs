@@ -148,7 +148,7 @@ async fn concurrent_outbox_claims_skip_locked_rows() {
 
     let claim_sql = "WITH candidate AS (
         SELECT id FROM event_outbox
-        WHERE status = 'pending' AND next_attempt_at <= NOW()
+        WHERE status = 'pending' AND next_attempt_at <= NOW() AND video_id = ANY($1)
         ORDER BY id
         FOR UPDATE SKIP LOCKED
         LIMIT 1
@@ -161,12 +161,14 @@ async fn concurrent_outbox_claims_skip_locked_rows() {
 
     let mut first_tx = pool.begin().await.expect("begin first claim transaction");
     let first_id: i64 = sqlx::query_scalar(claim_sql)
+        .bind(&video_ids[..])
         .fetch_one(&mut *first_tx)
         .await
         .expect("first worker claims an event");
 
     let mut second_tx = pool.begin().await.expect("begin second claim transaction");
     let second_id: i64 = sqlx::query_scalar(claim_sql)
+        .bind(&video_ids[..])
         .fetch_one(&mut *second_tx)
         .await
         .expect("second worker claims another event");
@@ -177,7 +179,7 @@ async fn concurrent_outbox_claims_skip_locked_rows() {
     second_tx.commit().await.expect("commit second claim");
 
     sqlx::query("DELETE FROM youtube_videos WHERE video_id = ANY($1)")
-        .bind(&video_ids)
+        .bind(&video_ids[..])
         .execute(&pool)
         .await
         .expect("cleanup concurrent claim test data");
