@@ -218,6 +218,7 @@ async fn retry_event(
         .bind(event_id).execute(&state.db).await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if result.rows_affected() == 0 { return Err(StatusCode::NOT_FOUND); }
+    state.delivery_notify.notify_one();
     Ok(StatusCode::ACCEPTED)
 }
 
