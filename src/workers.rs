@@ -22,6 +22,7 @@ struct RssJob {
     etag: Option<String>,
     last_modified: Option<String>,
     created_at: DateTime<Utc>,
+    verify_token: Option<String>,
 }
 
 #[derive(FromRow)]
@@ -213,7 +214,7 @@ pub async fn rss_worker(state: AppState) {
             FROM due
             WHERE subscriptions.channel_id = due.channel_id
             RETURNING subscriptions.channel_id, subscriptions.topic_url,
-                      subscriptions.etag, subscriptions.last_modified, subscriptions.created_at"
+                      subscriptions.etag, subscriptions.last_modified, subscriptions.created_at, subscriptions.verify_token"
         )
         .bind(RSS_BATCH_SIZE)
         .fetch_all(&state.db)
@@ -282,7 +283,7 @@ async fn process_rss_feed(state: AppState, job: RssJob, interval_seconds: u64) {
     }
 
     if !response.status().is_success() {
-        record_rss_failure(&state, &job.channel_id, format!("RSS HTTP {}", response.status())).await;
+        record_rss_failure(&state, &job.channel_id, job.verify_token.clone(), format!("RSS HTTP {}", response.status())).await;
         return;
     }
 
@@ -365,17 +366,19 @@ async fn process_rss_feed(state: AppState, job: RssJob, interval_seconds: u64) {
     }
 }
 
-async fn record_rss_failure(state: &AppState, channel_id: &str, message: String) {
+async fn record_rss_failure(state: &AppState, channel_id: &str, verify_token: Option<String>, message: String) {
     let result = sqlx::query(
         "UPDATE websub_subscriptions
          SET poll_failures = LEAST(poll_failures + 1, 10),
              last_error = $2,
              next_poll_at = NOW() + LEAST(3600, (30 * power(2, LEAST(poll_failures, 7)))::int) * INTERVAL '1 second',
              rss_locked_until = NULL
-         WHERE channel_id = $1"
+         WHERE channel_id = $1 AND verify_token IS NOT DISTINCT FROM $3
+           AND state IN ('active', 'pending')"
     )
     .bind(channel_id)
     .bind(&message)
+    .bind(verify_token)
     .execute(&state.db)
     .await;
 
