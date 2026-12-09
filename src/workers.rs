@@ -258,7 +258,7 @@ async fn process_rss_feed(state: AppState, job: RssJob, interval_seconds: u64) {
     let response = match request.send().await {
         Ok(response) => response,
         Err(err) => {
-            record_rss_failure(&state, &job.channel_id, err.to_string()).await;
+            record_rss_failure(&state, &job.channel_id, job.verify_token.clone(), err.to_string()).await;
             return;
         }
     };
@@ -287,7 +287,7 @@ async fn process_rss_feed(state: AppState, job: RssJob, interval_seconds: u64) {
     }
 
     if response.content_length().is_some_and(|length| length > RSS_BODY_LIMIT as u64) {
-        record_rss_failure(&state, &job.channel_id, "RSS response exceeded 1 MiB".into()).await;
+        record_rss_failure(&state, &job.channel_id, job.verify_token.clone(), "RSS response exceeded 1 MiB".into()).await;
         return;
     }
 
@@ -302,14 +302,14 @@ async fn process_rss_feed(state: AppState, job: RssJob, interval_seconds: u64) {
         match response.chunk().await {
             Ok(Some(chunk)) => {
                 if body.len().saturating_add(chunk.len()) > RSS_BODY_LIMIT {
-                    record_rss_failure(&state, &job.channel_id, "RSS response exceeded 1 MiB".into()).await;
+                    record_rss_failure(&state, &job.channel_id, job.verify_token.clone(), "RSS response exceeded 1 MiB".into()).await;
                     return;
                 }
                 body.extend_from_slice(&chunk);
             }
             Ok(None) => break,
             Err(err) => {
-                record_rss_failure(&state, &job.channel_id, err.to_string()).await;
+                record_rss_failure(&state, &job.channel_id, job.verify_token.clone(), err.to_string()).await;
                 return;
             }
         }
@@ -318,7 +318,7 @@ async fn process_rss_feed(state: AppState, job: RssJob, interval_seconds: u64) {
     let xml = match std::str::from_utf8(&body) {
         Ok(xml) => xml,
         Err(err) => {
-            record_rss_failure(&state, &job.channel_id, err.to_string()).await;
+            record_rss_failure(&state, &job.channel_id, job.verify_token.clone(), err.to_string()).await;
             return;
         }
     };
@@ -326,7 +326,7 @@ async fn process_rss_feed(state: AppState, job: RssJob, interval_seconds: u64) {
     let videos = match websub::parse_atom_entries(xml) {
         Ok(videos) => videos,
         Err(err) => {
-            record_rss_failure(&state, &job.channel_id, err.to_string()).await;
+            record_rss_failure(&state, &job.channel_id, job.verify_token.clone(), err.to_string()).await;
             return;
         }
     };
@@ -340,7 +340,7 @@ async fn process_rss_feed(state: AppState, job: RssJob, interval_seconds: u64) {
         let should_enqueue = should_enqueue_rss_video(video.published_at.clone(), video.updated_at.clone(), job.created_at.clone());
         if let Err(err) = persist_video(&state, video, "rss", should_enqueue).await {
             error!(channel_id = %job.channel_id, error = %err, "failed to persist RSS video");
-            record_rss_failure(&state, &job.channel_id, err.to_string()).await;
+            record_rss_failure(&state, &job.channel_id, job.verify_token.clone(), err.to_string()).await;
             return;
         }
     }
