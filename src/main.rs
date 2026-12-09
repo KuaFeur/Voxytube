@@ -241,7 +241,7 @@ async fn metrics(
                 AND (locked_at IS NULL OR locked_at < NOW() - INTERVAL '2 minutes'))::BIGINT AS stale_processing,
             EXTRACT(EPOCH FROM (NOW() - MIN(created_at) FILTER (WHERE status = 'pending')))::DOUBLE PRECISION AS oldest_pending_seconds,
             percentile_cont(0.50) WITHIN GROUP (
-                ORDER BY EXTRACT(EPOCH FROM (delivered_at - created_at))
+                ORDER BY EXTRACT(EPOCH FROM (delivered_at - created_at))::DOUBLE PRECISION
             ) FILTER (WHERE status = 'delivered' AND delivered_at >= NOW() - INTERVAL '24 hours') AS delivery_p50_seconds,
             percentile_cont(0.95) WITHIN GROUP (
                 ORDER BY EXTRACT(EPOCH FROM (delivered_at - created_at))
