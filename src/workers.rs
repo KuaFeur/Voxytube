@@ -471,7 +471,7 @@ async fn deliver_event(state: &AppState, worker_id: usize, job: DeliveryJob) {
         Ok(response) => {
             let retry_after = response.headers().get(reqwest::header::RETRY_AFTER)
                 .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<i64>().ok());
+                .and_then(|value| parse_retry_after(value, Utc::now()));
             let message = format!("destination endpoint returned HTTP {}", response.status());
             schedule_delivery_retry(state, worker_id, job, message, retry_after).await;
         }
@@ -520,6 +520,15 @@ fn should_enqueue_rss_video(
     published_at.or(updated_at).map(|date| date >= created_at).unwrap_or(true)
 }
 
+fn parse_retry_after(value: &str, now: DateTime<Utc>) -> Option<i64> {
+    if let Ok(seconds) = value.trim().parse::<i64>() {
+        return Some(seconds.clamp(1, 3600));
+    }
+    DateTime::parse_from_rfc2822(value).ok().map(|date| {
+        date.with_timezone(&Utc).signed_duration_since(now).num_seconds().clamp(1, 3600)
+    })
+}
+
 fn delivery_retry_delay(attempts: i32, retry_after: Option<i64>, jitter: i64) -> i64 {
     if let Some(retry_after) = retry_after {
         return retry_after.clamp(1, 3600);
@@ -552,6 +561,14 @@ mod tests {
         let created = Utc.with_ymd_and_hms(2026, 12, 2, 0, 0, 0).unwrap();
         let published = Utc.with_ymd_and_hms(2026, 11, 30, 0, 0, 0).unwrap();
         assert!(!should_enqueue_rss_video(Some(published), None, created));
+    }
+
+    #[test]
+    fn retry_after_accepts_seconds_and_http_dates() {
+        let now = Utc.with_ymd_and_hms(2015, 10, 21, 7, 27, 0).unwrap();
+        assert_eq!(parse_retry_after("120", now), Some(120));
+        assert_eq!(parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT", now), Some(60));
+        assert_eq!(parse_retry_after("invalid", now), None);
     }
 
     #[test]
