@@ -51,14 +51,14 @@ pub async fn challenge(State(state): State<AppState>, Query(query): Query<Challe
     }
     if mode == "subscribe" {
         let lease = query.lease_seconds.unwrap_or(86400).clamp(60, 31_536_000);
-        if let Err(e) = sqlx::query("UPDATE websub_subscriptions SET state='active', lease_expires_at=NOW()+($2 * INTERVAL '1 second'), last_error=NULL, updated_at=NOW(), subscription_locked_until=NULL WHERE topic_url=$1 AND state IN ('pending','active')")
-            .bind(&topic).bind(lease).execute(&state.db).await {
+        if let Err(e) = sqlx::query("UPDATE websub_subscriptions SET state='active', lease_expires_at=NOW()+($2 * INTERVAL '1 second'), last_error=NULL, updated_at=NOW(), subscription_locked_until=NULL WHERE topic_url=$1 AND state IN ('pending','active') AND verify_token=$3")
+            .bind(&topic).bind(lease).bind(token).execute(&state.db).await {
             error!(error=%e,"failed to activate WebSub subscription");
             return (StatusCode::SERVICE_UNAVAILABLE, "database error".into());
         }
     } else {
-        if let Err(e) = sqlx::query("DELETE FROM websub_subscriptions WHERE topic_url=$1 AND state='unsubscribing'")
-            .bind(&topic).execute(&state.db).await {
+        if let Err(e) = sqlx::query("DELETE FROM websub_subscriptions WHERE topic_url=$1 AND state='unsubscribing' AND verify_token=$2")
+            .bind(&topic).bind(token).execute(&state.db).await {
             error!(error=%e,"failed to remove WebSub subscription");
             return (StatusCode::SERVICE_UNAVAILABLE, "database error".into());
         }
