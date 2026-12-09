@@ -75,7 +75,7 @@ pub async fn subscription_worker(state: AppState) {
             FROM due
             WHERE subscriptions.channel_id = due.channel_id
             RETURNING subscriptions.channel_id, subscriptions.state, subscriptions.verify_token,
-                      subscriptions.subscription_lease_generation, subscriptions.subscription_failures AS failures"
+                      subscriptions.subscription_lease_generation AS lease_generation, subscriptions.subscription_failures AS failures"
         )
         .fetch_all(&state.db)
         .await;
@@ -260,7 +260,7 @@ pub async fn rss_worker(state: AppState) {
             WHERE subscriptions.channel_id = due.channel_id
             RETURNING subscriptions.channel_id, subscriptions.topic_url,
                       subscriptions.etag, subscriptions.last_modified, subscriptions.created_at, subscriptions.verify_token,
-                      subscriptions.rss_lease_generation"
+                      subscriptions.rss_lease_generation AS lease_generation"
         )
         .bind(RSS_BATCH_SIZE)
         .fetch_all(&state.db)
