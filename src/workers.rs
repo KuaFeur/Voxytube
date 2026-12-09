@@ -12,6 +12,7 @@ const DELIVERY_IDLE_POLL: Duration = Duration::from_millis(500);
 struct SubscriptionJob {
     channel_id: String,
     state: String,
+    verify_token: Option<String>,
 }
 
 #[derive(FromRow)]
@@ -53,7 +54,7 @@ pub async fn subscription_worker(state: AppState) {
             SET subscription_locked_until = NOW() + INTERVAL '1 minute'
             FROM due
             WHERE subscriptions.channel_id = due.channel_id
-            RETURNING subscriptions.channel_id, subscriptions.state"
+            RETURNING subscriptions.channel_id, subscriptions.state, subscriptions.verify_token"
         )
         .fetch_all(&state.db)
         .await;
@@ -73,7 +74,7 @@ pub async fn subscription_worker(state: AppState) {
         for job in jobs {
             let worker_state = state.clone();
             tasks.spawn(async move {
-                request_subscription(&worker_state, &job.channel_id, &job.state).await;
+                request_subscription(&worker_state, &job.channel_id, &job.state, job.verify_token).await;
             });
         }
         while let Some(result) = tasks.join_next().await {
@@ -84,11 +85,19 @@ pub async fn subscription_worker(state: AppState) {
     }
 }
 
-async fn request_subscription(state: &AppState, channel_id: &str, current_state: &str) {
+async fn request_subscription(
+    state: &AppState,
+    channel_id: &str,
+    current_state: &str,
+    verify: Option<String>,
+) {
     let row = sqlx::query(
-        "SELECT topic_url, secret, verify_token FROM websub_subscriptions WHERE channel_id = $1"
+        "SELECT topic_url, secret FROM websub_subscriptions
+         WHERE channel_id = $1 AND state = $2 AND verify_token IS NOT DISTINCT FROM $3"
     )
     .bind(channel_id)
+    .bind(current_state)
+    .bind(&verify)
     .fetch_optional(&state.db)
     .await;
 
@@ -110,7 +119,6 @@ async fn request_subscription(state: &AppState, channel_id: &str, current_state:
         }
     };
     let secret: Option<String> = sqlx::Row::try_get(&row, "secret").ok().flatten();
-    let verify: Option<String> = sqlx::Row::try_get(&row, "verify_token").ok().flatten();
     let mode = if current_state == "unsubscribing" { "unsubscribe" } else { "subscribe" };
 
     let mut form = vec![
@@ -154,7 +162,7 @@ async fn request_subscription(state: &AppState, channel_id: &str, current_state:
         }
         Err(err) => {
             warn!(channel_id, mode, error = %err, "WebSub request failed");
-            release_subscription_lock(state, channel_id, Some(err.to_string())).await;
+            release_subscription_lock(state, channel_id, Some(err.to_string()), current_state, verify.clone()).await;
         }
     }
 }
