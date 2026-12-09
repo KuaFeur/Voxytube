@@ -308,17 +308,20 @@ async fn retry_event(
     Ok(StatusCode::ACCEPTED)
 }
 
-pub(crate) async fn persist_video(state: &AppState, video: websub::VideoEntry, source: &str, enqueue: bool, expected_verify_token: Option<String>, expected_rss_generation: Option<i64>) -> anyhow::Result<()> {
+pub(crate) async fn persist_video(state: &AppState, video: websub::VideoEntry, source: &str, enqueue: bool, expected_verify_token: Option<String>, expected_secret: Option<String>, expected_rss_generation: Option<i64>) -> anyhow::Result<()> {
     let mut tx = state.db.begin().await?;
     let subscription_state = sqlx::query_scalar::<_, String>(
         "SELECT state FROM websub_subscriptions
-         WHERE channel_id = $1 AND verify_token IS NOT DISTINCT FROM $2
+         WHERE channel_id = $1
+           AND ($2::TEXT IS NULL OR verify_token IS NOT DISTINCT FROM $2)
+           AND ($3::TEXT IS NULL OR secret IS NOT DISTINCT FROM $3)
            AND state IN ('active', 'pending')
-           AND ($3::BIGINT IS NULL OR rss_lease_generation = $3)
+           AND ($4::BIGINT IS NULL OR rss_lease_generation = $4)
          FOR SHARE"
     )
     .bind(&video.channel_id)
     .bind(&expected_verify_token)
+    .bind(&expected_secret)
     .bind(expected_rss_generation)
     .fetch_optional(&mut *tx)
     .await?;
