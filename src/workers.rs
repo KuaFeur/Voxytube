@@ -487,7 +487,6 @@ async fn deliver_event(state: &AppState, worker_id: usize, job: DeliveryJob) {
             } else {
                 info!(worker_id, event_id = job.id, "webhook delivery result recorded if lease is current");
             }
-            }
         }
         Ok(response) => {
             let retry_after = response.headers().get(reqwest::header::RETRY_AFTER)
