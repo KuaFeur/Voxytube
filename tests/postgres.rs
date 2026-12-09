@@ -395,6 +395,7 @@ async fn stale_subscription_and_rss_workers_cannot_overwrite_reclaimed_leases() 
 
     let channel_id = format!("UC{}", Uuid::new_v4().simple());
     let topic = format!("https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}");
+    let initial_verify_token = Uuid::new_v4().to_string();
     sqlx::query(
         "INSERT INTO websub_subscriptions
          (channel_id, topic_url, callback_url, verify_token, state, next_poll_at)
@@ -403,7 +404,7 @@ async fn stale_subscription_and_rss_workers_cannot_overwrite_reclaimed_leases() 
     .bind(&channel_id)
     .bind(&topic)
     .bind("https://example.test/websub")
-    .bind(Uuid::new_v4().to_string())
+    .bind(&initial_verify_token)
     .execute(&pool)
     .await
     .expect("insert lease fencing subscription");
@@ -460,7 +461,10 @@ async fn stale_subscription_and_rss_workers_cannot_overwrite_reclaimed_leases() 
     let first_subscription_generation: i64 = sqlx::query_scalar(
         "UPDATE websub_subscriptions
          SET subscription_lease_generation = subscription_lease_generation + 1,
-             subscription_locked_until = NOW() + INTERVAL '1 minute'
+             subscription_locked_until = NOW() + INTERVAL '1 minute',
+             verify_token = gen_random_uuid()::text,
+             rss_locked_until = NULL,
+             rss_lease_generation = rss_lease_generation + 1
          WHERE channel_id=$1
          RETURNING subscription_lease_generation"
     )
@@ -468,6 +472,27 @@ async fn stale_subscription_and_rss_workers_cannot_overwrite_reclaimed_leases() 
     .fetch_one(&pool)
     .await
     .expect("claim first subscription lease");
+
+    let rotated_verify_token: String = sqlx::query_scalar(
+        "SELECT verify_token FROM websub_subscriptions WHERE channel_id=$1"
+    )
+    .bind(&channel_id)
+    .fetch_one(&pool)
+    .await
+    .expect("read rotated WebSub challenge token");
+    assert_ne!(rotated_verify_token, initial_verify_token);
+
+    let delayed_old_challenge = sqlx::query(
+        "UPDATE websub_subscriptions
+         SET lease_expires_at=NOW()+INTERVAL '1 day'
+         WHERE channel_id=$1 AND state='active' AND verify_token=$2"
+    )
+    .bind(&channel_id)
+    .bind(&initial_verify_token)
+    .execute(&pool)
+    .await
+    .expect("attempt delayed old WebSub challenge");
+    assert_eq!(delayed_old_challenge.rows_affected(), 0);
 
     let second_subscription_generation: i64 = sqlx::query_scalar(
         "UPDATE websub_subscriptions
