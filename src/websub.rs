@@ -51,16 +51,24 @@ pub async fn challenge(State(state): State<AppState>, Query(query): Query<Challe
     }
     if mode == "subscribe" {
         let lease = query.lease_seconds.unwrap_or(86400).clamp(60, 31_536_000);
-        if let Err(e) = sqlx::query("UPDATE websub_subscriptions SET state='active', lease_expires_at=NOW()+($2 * INTERVAL '1 second'), last_error=NULL, updated_at=NOW() WHERE topic_url=$1 AND state IN ('pending','active')")
-            .bind(&topic).bind(lease).execute(&state.db).await {
-            error!(error=%e,"failed to activate WebSub subscription");
-            return (StatusCode::SERVICE_UNAVAILABLE, "database error".into());
+        match sqlx::query("UPDATE websub_subscriptions SET state='active', lease_expires_at=NOW()+($2 * INTERVAL '1 second'), last_error=NULL, updated_at=NOW(), subscription_locked_until=NULL, subscription_failures=0, subscription_next_attempt_at=NULL WHERE topic_url=$1 AND state IN ('pending','active') AND verify_token=$3")
+            .bind(&topic).bind(lease).bind(token).execute(&state.db).await {
+            Ok(result) if result.rows_affected() == 1 => {},
+            Ok(_) => return (StatusCode::GONE, "subscription changed during challenge".into()),
+            Err(e) => {
+                error!(error=%e,"failed to activate WebSub subscription");
+                return (StatusCode::SERVICE_UNAVAILABLE, "database error".into());
+            }
         }
     } else {
-        if let Err(e) = sqlx::query("DELETE FROM websub_subscriptions WHERE topic_url=$1 AND state='unsubscribing'")
-            .bind(&topic).execute(&state.db).await {
-            error!(error=%e,"failed to remove WebSub subscription");
-            return (StatusCode::SERVICE_UNAVAILABLE, "database error".into());
+        match sqlx::query("DELETE FROM websub_subscriptions WHERE topic_url=$1 AND state='unsubscribing' AND verify_token=$2")
+            .bind(&topic).bind(token).execute(&state.db).await {
+            Ok(result) if result.rows_affected() == 1 => {},
+            Ok(_) => return (StatusCode::GONE, "subscription changed during challenge".into()),
+            Err(e) => {
+                error!(error=%e,"failed to remove WebSub subscription");
+                return (StatusCode::SERVICE_UNAVAILABLE, "database error".into());
+            }
         }
     }
     info!(mode, "WebSub challenge verified");
@@ -105,7 +113,7 @@ pub async fn notification(State(state): State<AppState>, headers: HeaderMap, bod
     }
     for video in videos {
         info!(channel_id = %video.channel_id, video_id = %video.video_id, title = %video.title, "WebSub video notification accepted");
-        if let Err(e) = persist_video(&state, video, "websub", true).await {
+        if let Err(e) = persist_video(&state, video, "websub", true, None, Some(secret.clone()), None).await {
             error!(error=%e, "failed to persist WebSub event");
             return StatusCode::SERVICE_UNAVAILABLE;
         }
