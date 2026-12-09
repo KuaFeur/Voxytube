@@ -364,9 +364,15 @@ async fn stale_delivery_attempt_cannot_overwrite_a_reclaimed_event() {
         .expect("read recovered attempt");
     assert_eq!(recovered_attempt, 4);
 
-    sqlx::query("DELETE FROM youtube_videos WHERE video_id = ANY($1)")
-        .bind(&[video_id, null_lock_video][..])
+    sqlx::query("DELETE FROM youtube_videos WHERE video_id=$1")
+        .bind(video_id)
         .execute(&pool)
         .await
-        .expect("cleanup fencing fixtures");
+        .expect("cleanup first fencing fixture");
+
+    sqlx::query("DELETE FROM youtube_videos WHERE video_id=$1")
+        .bind(null_lock_video)
+        .execute(&pool)
+        .await
+        .expect("cleanup null lease fixture");
 }
