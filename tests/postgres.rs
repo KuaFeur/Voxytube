@@ -250,3 +250,70 @@ async fn operational_metrics_query_handles_delivery_percentiles() {
         .await
         .expect("cleanup metrics fixtures");
 }
+
+
+#[tokio::test]
+async fn stale_delivery_attempt_cannot_overwrite_a_reclaimed_event() {
+    let database_url = std::env::var("DATABASE_URL")
+        .expect("DATABASE_URL must point to the CI PostgreSQL service");
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await
+        .expect("connect to PostgreSQL");
+
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("apply VoxyTube migrations");
+
+    let channel_id = format!("UC{}", Uuid::new_v4().simple());
+    let video_id = format!("fencetest{}", Uuid::new_v4().simple());
+    sqlx::query("INSERT INTO youtube_videos (video_id, channel_id, title) VALUES ($1,$2,$3)")
+        .bind(&video_id)
+        .bind(&channel_id)
+        .bind("Outbox fencing test")
+        .execute(&pool)
+        .await
+        .expect("insert fixture video");
+    let event_id: i64 = sqlx::query_scalar(
+        "INSERT INTO event_outbox (video_id, payload, status, attempts, locked_at) VALUES ($1,$2,'processing',1,NOW()-INTERVAL '3 minutes') RETURNING id"
+    )
+    .bind(&video_id)
+    .bind(serde_json::json!({"video_id": video_id}))
+    .fetch_one(&pool)
+    .await
+    .expect("insert expired delivery lease");
+
+    let reclaimed = sqlx::query(
+        "UPDATE event_outbox SET attempts=attempts+1, locked_at=NOW() WHERE id=$1 AND status='processing' AND locked_at < NOW()-INTERVAL '2 minutes'"
+    )
+    .bind(event_id)
+    .execute(&pool)
+    .await
+    .expect("reclaim expired lease");
+    assert_eq!(reclaimed.rows_affected(), 1);
+
+    let stale_completion = sqlx::query(
+        "UPDATE event_outbox SET status='delivered', delivered_at=NOW(), locked_at=NULL WHERE id=$1 AND status='processing' AND attempts=$2"
+    )
+    .bind(event_id)
+    .bind(1_i32)
+    .execute(&pool)
+    .await
+    .expect("execute stale completion");
+    assert_eq!(stale_completion.rows_affected(), 0, "an older worker must not complete a newer lease");
+
+    let current_attempt: i32 = sqlx::query_scalar("SELECT attempts FROM event_outbox WHERE id=$1")
+        .bind(event_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read current attempt");
+    assert_eq!(current_attempt, 2);
+
+    sqlx::query("DELETE FROM youtube_videos WHERE video_id=$1")
+        .bind(video_id)
+        .execute(&pool)
+        .await
+        .expect("cleanup fencing fixture");
+}
