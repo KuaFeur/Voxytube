@@ -34,8 +34,13 @@ struct DeliveryJob {
 
 pub async fn subscription_worker(state: AppState) {
     let mut interval = tokio::time::interval(Duration::from_secs(2));
+    let mut shutdown = state.shutdown_rx.clone();
     loop {
-        interval.tick().await;
+        if *shutdown.borrow() { break; }
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            _ = interval.tick() => {},
+        }
         let jobs = sqlx::query_as::<_, SubscriptionJob>(
             "WITH due AS (
                 SELECT channel_id
@@ -195,9 +200,14 @@ async fn release_subscription_lock(
 pub async fn rss_worker(state: AppState) {
     let interval_seconds = state.config.rss_interval_seconds.max(60);
     let mut interval = tokio::time::interval(Duration::from_secs(2));
+    let mut shutdown = state.shutdown_rx.clone();
 
     loop {
-        interval.tick().await;
+        if *shutdown.borrow() { break; }
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            _ = interval.tick() => {},
+        }
         let jobs = sqlx::query_as::<_, RssJob>(
             "WITH due AS (
                 SELECT channel_id
@@ -394,9 +404,14 @@ async fn record_rss_failure(state: &AppState, channel_id: &str, verify_token: Op
 }
 
 pub async fn delivery_worker(state: AppState, worker_id: usize) {
+    let mut shutdown = state.shutdown_rx.clone();
     loop {
+        if *shutdown.borrow() { break; }
         if state.config.webhook_url.is_empty() {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+            }
             continue;
         }
 
@@ -426,13 +441,17 @@ pub async fn delivery_worker(state: AppState, worker_id: usize) {
             Ok(job) => job,
             Err(err) => {
                 error!(worker_id, error = %err, "delivery worker failed to claim event");
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+                }
                 continue;
             }
         };
 
         let Some(job) = job else {
             tokio::select! {
+                _ = shutdown.changed() => break,
                 _ = state.delivery_notify.notified() => {},
                 _ = tokio::time::sleep(DELIVERY_IDLE_POLL) => {},
             }
