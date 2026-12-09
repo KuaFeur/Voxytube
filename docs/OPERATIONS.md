@@ -35,6 +35,17 @@ cp /tmp/voxytube.dump /home/container/data/voxytube.dump
 
 To restore a custom-format dump, place it in the persistent data directory, set `POSTGRES_RESTORE_FILE=/home/container/data/voxytube.dump` in the Egg, and start the server. The entrypoint restores it before starting Rust, assigns restored objects to the application database user, and creates a marker so the same dump is not applied on every restart. To deliberately apply that same dump again, stop the server and remove the matching `.restore_done.*` marker first. Keep an additional copy outside the container; a persistent volume is not a backup by itself.
 
+## Operational metrics
+
+The authenticated `GET /api/v1/metrics` endpoint returns database-backed queue and subscription metrics:
+
+- Outbox counts for pending, processing, delivered, and dead events.
+- Processing events whose lease is stale and the age of the oldest pending event.
+- P50 and P95 delivery latency for events delivered in the last 24 hours.
+- Subscription counts grouped by state.
+
+Send the same `Authorization: Bearer $API_TOKEN` header used by the management API. Latency values measure time from outbox creation to successful delivery; they do not measure YouTube publication-to-webhook latency. Metrics are computed from PostgreSQL when requested, not exported as Prometheus metrics.
+
 ## Delivery semantics
 
 VoxyTube persists a video and its outbox event in one PostgreSQL transaction. Delivery is at-least-once: a network timeout can occur after the receiver has accepted the request. The receiver should deduplicate using the `Idempotency-Key` header. Events that reach 20 failed attempts move to the `dead` state and require operator inspection.
