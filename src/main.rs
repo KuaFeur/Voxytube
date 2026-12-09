@@ -15,7 +15,7 @@ use sqlx::{postgres::PgPoolOptions, FromRow};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::Notify;
 use tower_http::{limit::RequestBodyLimitLayer, trace::TraceLayer};
-use tracing::{error, info, warn};
+use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Clone)]
@@ -221,130 +221,6 @@ async fn retry_event(
     Ok(StatusCode::ACCEPTED)
 }
 
-async fn request_subscription(state: &AppState, channel_id: &str, mode: &str) {
-    let row = sqlx::query("SELECT topic_url, secret, verify_token FROM websub_subscriptions WHERE channel_id=$1")
-        .bind(channel_id).fetch_optional(&state.db).await;
-    let Ok(Some(row)) = row else { return };
-    let topic: String = sqlx::Row::try_get(&row, "topic_url").unwrap_or_default();
-    let secret: String = sqlx::Row::try_get(&row, "secret").unwrap_or_default();
-    let verify: String = sqlx::Row::try_get(&row, "verify_token").unwrap_or_default();
-    let response = state.http.post(&state.config.hub_url).form(&[
-        ("hub.callback", state.config.callback_url.as_str()),
-        ("hub.mode", mode),
-        ("hub.topic", topic.as_str()),
-        ("hub.verify", "async"),
-        ("hub.verify_token", verify.as_str()),
-        ("hub.lease_seconds", "864000"),
-        ("hub.secret", secret.as_str()),
-    ]).send().await;
-    match response {
-        Ok(r) if r.status().is_success() => { let _ = sqlx::query("UPDATE websub_subscriptions SET updated_at=NOW(), last_error=NULL WHERE channel_id=$1").bind(channel_id).execute(&state.db).await; info!(channel_id, mode, "WebSub request accepted by hub"); },
-        Ok(r) => {
-            let msg = format!("hub returned HTTP {}", r.status());
-            warn!(channel_id, %msg, "WebSub request failed");
-            let _ = sqlx::query("UPDATE websub_subscriptions SET last_error=$2, updated_at=NOW() WHERE channel_id=$1")
-                .bind(channel_id).bind(msg).execute(&state.db).await;
-        }
-        Err(e) => {
-            warn!(channel_id, error=%e, "WebSub request failed");
-            let _ = sqlx::query("UPDATE websub_subscriptions SET last_error=$2, updated_at=NOW() WHERE channel_id=$1")
-                .bind(channel_id).bind(e.to_string()).execute(&state.db).await;
-        }
-    }
-}
-
-async fn subscription_worker(state: AppState) {
-    let mut interval = tokio::time::interval(Duration::from_secs(300));
-    loop {
-        interval.tick().await;
-        let rows = sqlx::query("SELECT channel_id, state FROM websub_subscriptions WHERE state IN ('pending','active','unsubscribing') AND (state='unsubscribing' OR lease_expires_at IS NULL OR lease_expires_at < NOW() + INTERVAL '12 hours') AND updated_at < NOW() - INTERVAL '4 minutes'")
-            .fetch_all(&state.db).await;
-        match rows {
-            Ok(rows) => for row in rows {
-                let id: String = sqlx::Row::try_get(&row, "channel_id").unwrap_or_default();
-                let current_state: String = sqlx::Row::try_get(&row, "state").unwrap_or_default();
-                let mode = if current_state == "unsubscribing" { "unsubscribe" } else { "subscribe" };
-                request_subscription(&state, &id, mode).await;
-            },
-            Err(e) => error!(error=%e,"subscription renewal query failed"),
-        }
-    }
-}
-
-async fn rss_worker(state: AppState) {
-    let interval_seconds = state.config.rss_interval_seconds.max(60);
-    // Check eligibility more frequently than the per-channel polling interval.
-    // A scheduler ticking at the same cadence as RSS_INTERVAL_SECONDS can miss
-    // due rows when next_poll_at falls just after a scheduler tick.
-    let mut interval = tokio::time::interval(Duration::from_secs(30));
-    loop {
-        interval.tick().await;
-        let rows = sqlx::query("SELECT channel_id, topic_url, etag, last_modified, created_at FROM websub_subscriptions WHERE state IN ('active','pending') AND (next_poll_at IS NULL OR next_poll_at <= NOW())")
-            .fetch_all(&state.db).await;
-        let rows = match rows {
-            Ok(rows) => rows,
-            Err(e) => {
-                error!(error=%e, "RSS scheduler query failed");
-                continue;
-            }
-        };
-        for row in rows {
-            let channel_id: String = sqlx::Row::try_get(&row, "channel_id").unwrap_or_default();
-            let topic: String = sqlx::Row::try_get(&row, "topic_url").unwrap_or_default();
-            let etag: Option<String> = sqlx::Row::try_get(&row, "etag").ok().flatten();
-            let modified: Option<String> = sqlx::Row::try_get(&row, "last_modified").ok().flatten();
-            let created: chrono::DateTime<Utc> = sqlx::Row::try_get(&row, "created_at").unwrap_or_else(|_| Utc::now());
-            let mut req = state.http.get(&topic);
-            if let Some(v) = etag.as_deref() { req = req.header(reqwest::header::IF_NONE_MATCH, v); }
-            if let Some(v) = modified.as_deref() { req = req.header(reqwest::header::IF_MODIFIED_SINCE, v); }
-            match req.send().await {
-                Ok(resp) if resp.status() == reqwest::StatusCode::NOT_MODIFIED => {
-                    let _ = sqlx::query("UPDATE websub_subscriptions SET poll_failures=0, next_poll_at=NOW()+($2 * INTERVAL '1 second') WHERE channel_id=$1")
-                        .bind(&channel_id).bind(interval_seconds as i64).execute(&state.db).await;
-                }
-                Ok(resp) if resp.status().is_success() => {
-                    let new_etag = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_owned);
-                    let new_modified = resp.headers().get(reqwest::header::LAST_MODIFIED).and_then(|v| v.to_str().ok()).map(str::to_owned);
-                    match resp.text().await {
-                        Ok(xml) => match websub::parse_atom_entries(&xml) {
-                            Ok(videos) => {
-                                for video in videos {
-                                    if video.channel_id != channel_id { continue; }
-                                    let recent = video.published_at.map(|d| d >= created).unwrap_or(false);
-                                    if let Err(e) = persist_video(&state, video, "rss", recent).await {
-                                        error!(channel_id, error=%e, "RSS event persistence failed");
-                                    }
-                                }
-                                let _ = sqlx::query("UPDATE websub_subscriptions SET etag=COALESCE($2,etag), last_modified=COALESCE($3,last_modified), poll_failures=0, last_error=NULL, next_poll_at=NOW()+($4 * INTERVAL '1 second') WHERE channel_id=$1")
-                                    .bind(&channel_id).bind(new_etag).bind(new_modified).bind(interval_seconds as i64).execute(&state.db).await;
-                            }
-                            Err(e) => {
-                                warn!(channel_id, error=%e, "RSS feed parsing failed");
-                                let _ = sqlx::query("UPDATE websub_subscriptions SET poll_failures=LEAST(poll_failures+1,10), last_error=$2, next_poll_at=NOW()+LEAST(3600, (30 * power(2, LEAST(poll_failures,7)))::int) * INTERVAL '1 second' WHERE channel_id=$1")
-                                    .bind(&channel_id).bind(e.to_string()).execute(&state.db).await;
-                            },
-                        },
-                        Err(e) => {
-                            warn!(channel_id, error=%e, "RSS response body failed");
-                            let _ = sqlx::query("UPDATE websub_subscriptions SET poll_failures=LEAST(poll_failures+1,10), last_error=$2, next_poll_at=NOW()+LEAST(3600, (30 * power(2, LEAST(poll_failures,7)))::int) * INTERVAL '1 second' WHERE channel_id=$1")
-                                .bind(&channel_id).bind(e.to_string()).execute(&state.db).await;
-                        },
-                    }
-                }
-                Ok(resp) => {
-                    let status = resp.status();
-                    let _ = sqlx::query("UPDATE websub_subscriptions SET poll_failures=LEAST(poll_failures+1,10), last_error=$2, next_poll_at=NOW()+LEAST(3600, (30 * power(2, LEAST(poll_failures,7)))::int) * INTERVAL '1 second' WHERE channel_id=$1")
-                        .bind(&channel_id).bind(format!("RSS HTTP {status}")).execute(&state.db).await;
-                }
-                Err(e) => {
-                    let _ = sqlx::query("UPDATE websub_subscriptions SET poll_failures=LEAST(poll_failures+1,10), last_error=$2, next_poll_at=NOW()+LEAST(3600, (30 * power(2, LEAST(poll_failures,7)))::int) * INTERVAL '1 second' WHERE channel_id=$1")
-                        .bind(&channel_id).bind(e.to_string()).execute(&state.db).await;
-                }
-            }
-        }
-    }
-}
-
 pub(crate) async fn persist_video(state: &AppState, video: websub::VideoEntry, source: &str, enqueue: bool) -> anyhow::Result<()> {
     let mut tx = state.db.begin().await?;
     let inserted = sqlx::query("INSERT INTO youtube_videos (video_id,channel_id,channel_title,title,published_at,updated_at,first_seen_at) VALUES ($1,$2,$3,$4,$5,$6,NOW()) ON CONFLICT(video_id) DO NOTHING")
@@ -366,45 +242,6 @@ pub(crate) async fn persist_video(state: &AppState, video: websub::VideoEntry, s
         state.delivery_notify.notify_one();
     }
     Ok(())
-}
-
-async fn delivery_worker(state: AppState) {
-    let mut interval = tokio::time::interval(Duration::from_secs(3));
-    loop {
-        interval.tick().await;
-        if state.config.webhook_url.is_empty() { continue; }
-        let row = sqlx::query("WITH candidate AS (SELECT id FROM event_outbox WHERE (status='pending' OR (status='processing' AND locked_at < NOW() - INTERVAL '2 minutes')) AND next_attempt_at<=NOW() ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE event_outbox SET status='processing', locked_at=NOW(), attempts=attempts+1 FROM candidate WHERE event_outbox.id=candidate.id RETURNING event_outbox.id,event_outbox.payload,event_outbox.attempts")
-            .fetch_optional(&state.db).await;
-        let Ok(Some(row)) = row else { continue };
-        let id: i64 = sqlx::Row::try_get(&row, "id").unwrap_or_default();
-        let payload: serde_json::Value = sqlx::Row::try_get(&row, "payload").unwrap_or_default();
-        let attempts: i32 = sqlx::Row::try_get(&row, "attempts").unwrap_or(1);
-        let mut request = state.http.post(&state.config.webhook_url)
-            .header("Idempotency-Key", format!("voxytube-{id}")).json(&payload);
-        if let Some(token) = &state.config.webhook_token {
-            request = request.bearer_auth(token);
-        }
-        match request.send().await {
-            Ok(resp) if resp.status().is_success() => {
-                let _ = sqlx::query("UPDATE event_outbox SET status='delivered',delivered_at=NOW(),last_error=NULL WHERE id=$1")
-                    .bind(id).execute(&state.db).await;
-                info!(outbox_id=id,"event delivered to destination");
-            }
-            Ok(resp) => {
-                let delay = (5_i64 * 2_i64.pow(attempts.clamp(1,10) as u32)).min(3600);
-                let message = format!("destination endpoint returned HTTP {}", resp.status());
-                let status = if attempts >= 20 { "dead" } else { "pending" };
-                let _ = sqlx::query("UPDATE event_outbox SET status=$2,last_error=$3,next_attempt_at=NOW()+($4 * INTERVAL '1 second') WHERE id=$1")
-                    .bind(id).bind(status).bind(message).bind(delay).execute(&state.db).await;
-            }
-            Err(e) => {
-                let delay = (5_i64 * 2_i64.pow(attempts.clamp(1,10) as u32)).min(3600);
-                let status = if attempts >= 20 { "dead" } else { "pending" };
-                let _ = sqlx::query("UPDATE event_outbox SET status=$2,last_error=$3,next_attempt_at=NOW()+($4 * INTERVAL '1 second') WHERE id=$1")
-                    .bind(id).bind(status).bind(e.to_string()).bind(delay).execute(&state.db).await;
-            }
-        }
-    }
 }
 
 async fn shutdown_signal() {
