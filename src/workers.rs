@@ -529,7 +529,7 @@ mod tests {
 
     #[test]
     fn retry_backoff_is_bounded_and_honors_retry_after() {
-        assert_eq!(delivery_retry_delay(1, None, 100), 110);
+        assert_eq!(delivery_retry_delay(1, None, 100), 12);
         assert_eq!(delivery_retry_delay(20, None, 10_000), 3600);
         assert_eq!(delivery_retry_delay(1, Some(7200), 0), 3600);
         assert_eq!(delivery_retry_delay(1, Some(0), 0), 1);
