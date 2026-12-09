@@ -96,14 +96,13 @@ pub async fn notification(State(state): State<AppState>, headers: HeaderMap, bod
         warn!("WebSub batch contains more than one channel");
         return StatusCode::BAD_REQUEST;
     }
-    let row = sqlx::query("SELECT secret, verify_token FROM websub_subscriptions WHERE channel_id=$1 AND state='active'")
+    let row = sqlx::query("SELECT secret FROM websub_subscriptions WHERE channel_id=$1 AND state='active'")
         .bind(&channel_id).fetch_optional(&state.db).await;
     let Ok(Some(row)) = row else {
         warn!(channel_id, "notification for unsubscribed channel");
         return StatusCode::FORBIDDEN;
     };
     let secret: Option<String> = row.try_get("secret").ok().flatten();
-    let verify_token: Option<String> = row.try_get("verify_token").ok().flatten();
     let Some(secret) = secret else {
         warn!(channel_id, "active subscription has no secret");
         return StatusCode::UNAUTHORIZED;
