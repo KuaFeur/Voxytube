@@ -591,7 +591,7 @@ fn subscription_retry_delay(failures: i32, retry_after: Option<i64>, jitter: i64
     if let Some(retry_after) = retry_after {
         return retry_after.clamp(1, 3600);
     }
-    let exponent = failures.clamp(0, 7) as u32;
+    let exponent = failures.clamp(0, 8) as u32;
     let base_delay = (15_i64 * 2_i64.pow(exponent)).min(3600);
     base_delay.saturating_add(jitter.clamp(0, base_delay / 4)).min(3600)
 }
