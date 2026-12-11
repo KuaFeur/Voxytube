@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        image: postgres:19
         env:
           POSTGRES_USER: voxytube
           POSTGRES_PASSWORD: voxytube_test_password
@@ -53,4 +53,4 @@ jobs:
       - name: Validate Pelican Egg JSON
         run: python3 -m json.tool deploy/pelican/egg-voxytube.json >/dev/null
       - name: Validate container entrypoint syntax
-        run: bash -n docker/entrypoint.sh
+        run: bash -n docker/entrypoint.sh && bash -n docker/upgrade-postgres-15-to-19.sh

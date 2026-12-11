@@ -115,7 +115,7 @@ Generate a management token:
 openssl rand -hex 32
 ```
 
-The PostgreSQL instance is internal. **Do not expose port `5432` publicly.** Persist `/home/container/data`: it contains the database and delivery history.
+The PostgreSQL 19 instance is internal. **Do not expose port `5432` publicly.** Persist `/home/container/data`: it contains the database and delivery history. Existing PostgreSQL 15 clusters are upgraded automatically in copy mode; the original cluster is retained at `postgres.pg15-backup` for rollback. The upgrade refuses unsupported source majors rather than risking the data.
 
 For Docker deployment, reverse-proxy configuration, backups and restore procedures, follow the **[official documentation](https://voxytube.gitbook.io)**.
 
@@ -183,7 +183,7 @@ Events are persisted before delivery. If `WEBHOOK_URL` is empty, delivery is dis
 
 - **Language:** Rust (edition 2024)
 - **HTTP framework:** Axum
-- **Database:** PostgreSQL
+- **Database:** Embedded PostgreSQL 19 (automatic copy-mode migration from PostgreSQL 15, with the original cluster retained for rollback)
 - **Notification transport:** YouTube WebSub
 - **Fallback:** RSS reconciliation
 - **Deployment:** Docker, Pelican and Pterodactyl
@@ -192,7 +192,7 @@ VoxyTube does not rely on YouTube page scraping, `yt-dlp` or a YouTube Data API 
 
 ## Development
 
-Requirements: Rust stable and PostgreSQL 14 or newer.
+Requirements: Rust stable and PostgreSQL 19.
 
 ```bash
 git clone https://github.com/KuaFeur/Voxytube.git

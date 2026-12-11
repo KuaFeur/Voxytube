@@ -4,7 +4,7 @@ set -Eeuo pipefail
 DATA_DIR="${VOXYTUBE_DATA_DIR:-/home/container/data}"
 PGDATA="${POSTGRES_DATA_DIR:-$DATA_DIR/postgres}"
 PG_RUN_DIR="$PGDATA/run"
-PG_BIN="${PG_BIN:-$(find /usr/lib/postgresql -type f -name initdb -printf '%h\n' 2>/dev/null | sort -V | tail -n1)}"
+PG_BIN="${PG_BIN:-/usr/lib/postgresql/19/bin}"
 DB_NAME="${POSTGRES_DB:-voxytube}"
 DB_USER="${POSTGRES_USER:-voxytube}"
 DB_PASSWORD_FILE="$DATA_DIR/.postgres_password"
@@ -27,6 +27,9 @@ fi
 
 mkdir -p "$DATA_DIR" "$PGDATA"
 chmod 0700 "$PGDATA"
+
+# Upgrade existing PostgreSQL 15 data to 19 in copy mode; keep the original cluster for rollback.
+/usr/local/bin/voxytube-upgrade-postgres-15-to-19 "$PGDATA" "$DATA_DIR"
 if [[ "$(id -u)" -eq 0 ]]; then
   chown -R postgres:postgres "$PGDATA"
 elif [[ ! -w "$PGDATA" ]]; then
