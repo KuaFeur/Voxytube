@@ -27,6 +27,9 @@ fi
 
 mkdir -p "$DATA_DIR" "$PGDATA"
 chmod 0700 "$PGDATA"
+
+# Upgrade existing PostgreSQL 15 data to 19 in copy mode; keep the original cluster for rollback.
+/usr/local/bin/voxytube-upgrade-postgres-15-to-19 "$PGDATA" "$DATA_DIR"
 if [[ "$(id -u)" -eq 0 ]]; then
   chown -R postgres:postgres "$PGDATA"
 elif [[ ! -w "$PGDATA" ]]; then

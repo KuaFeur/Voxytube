@@ -7,7 +7,7 @@
   "exported_at": "2026-11-13T00:00:00+00:00",
   "name": "VoxyTube",
   "author": "Kua <https://github.com/KuaFeur>",
-  "description": "YouTube WebSub notification gateway. Rust and PostgreSQL are bundled in one container.",
+  "description": "YouTube WebSub notification gateway. Rust and embedded PostgreSQL 19 are bundled in one container; existing PostgreSQL 15 data is upgraded in copy mode with the original retained for rollback.",
   "features": null,
   "docker_images": {
     "ghcr.io/kuafeur/voxytube:latest": "ghcr.io/kuafeur/voxytube:latest"
